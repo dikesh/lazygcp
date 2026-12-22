@@ -9,11 +9,13 @@ import (
 
 	"github.com/dikesh/lazygcp/internal/auth"
 	"github.com/dikesh/lazygcp/internal/resource"
+	"github.com/dikesh/lazygcp/internal/services/cloudbuild"
 	"github.com/dikesh/lazygcp/internal/services/compute"
 	"github.com/dikesh/lazygcp/internal/services/demo"
 	"github.com/dikesh/lazygcp/internal/services/gke"
 	"github.com/dikesh/lazygcp/internal/services/logs"
 	"github.com/dikesh/lazygcp/internal/services/run"
+	"github.com/dikesh/lazygcp/internal/services/runjobs"
 	"github.com/dikesh/lazygcp/internal/services/storage"
 	"github.com/dikesh/lazygcp/internal/ui"
 )
@@ -71,6 +73,8 @@ func main() {
 		providers = []resource.Provider{
 			compute.New(factory),
 			run.New(factory),
+			runjobs.New(factory),
+			cloudbuild.New(factory),
 			storage.New(factory),
 			gke.New(factory),
 			logs.NewProvider(logFetcher),

@@ -15,7 +15,6 @@ import (
 	"github.com/dikesh/lazygcp/internal/auth"
 	"github.com/dikesh/lazygcp/internal/resource"
 	"github.com/dikesh/lazygcp/internal/services/logs"
-	"github.com/dikesh/lazygcp/internal/services/storage"
 )
 
 type viewMode int
@@ -179,7 +178,7 @@ func NewModel(cfg Config) Model {
 
 	pi := textinput.New()
 	pi.Prompt = ": "
-	pi.Placeholder = "gce, run, gcs, gke, logs, proj, ro, q"
+	pi.Placeholder = "gce, run, jobs, build, gcs, gke, logs, proj, ro, q"
 	pi.CharLimit = 48
 
 	ci := textinput.New()
@@ -732,8 +731,13 @@ func (m Model) switchProvider(idx int) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) stepUpPath() (tea.Model, tea.Cmd) {
-	id := m.activeProvider().ID()
-	m.paths[id] = storage.ParentPath(m.paths[id])
+	prov := m.activeProvider()
+	id := prov.ID()
+	if nav, ok := prov.(resource.PathNavigator); ok {
+		m.paths[id] = nav.ParentPath(m.paths[id])
+	} else {
+		m.paths[id] = ""
+	}
 	m.filterInput.Reset()
 	m.cursor = 0
 	m.tableOffset = 0
@@ -1362,7 +1366,11 @@ func (m Model) renderTable(width, bodyRows int) string {
 		titleLeft += " " + m.th.metaText.Render("(0)")
 	}
 	if p := m.activePath(); p != "" {
-		titleLeft += "  " + m.th.envBadge.Render("gs://"+p)
+		crumb := p
+		if nav, ok := m.activeProvider().(resource.PathNavigator); ok {
+			crumb = nav.FormatPath(p)
+		}
+		titleLeft += "  " + m.th.envBadge.Render(crumb)
 	}
 
 	titleLine := TruncateCell(titleLeft, width)
@@ -1733,10 +1741,10 @@ func (m Model) viewHelpModal() string {
 	rows := [][2]string{
 		{"j / k / ↑ / ↓", "Move cursor"},
 		{"g / G / Ctrl+u / Ctrl+d", "Jump top / bottom / half-page"},
-		{"Tab / Shift+Tab / 1-5", "Switch GCP service"},
-		{"Enter / Backspace", "Drill into container (GCS) or describe"},
+		{"Tab / Shift+Tab / 1-7", "Switch GCP service"},
+		{"Enter / Backspace", "Drill into container (GCS, Run Jobs) or describe"},
 		{"/", "Filter current table"},
-		{":", "Command palette (:gce, :run, :gcs, :gke, :logs, :proj, :ro, :q)"},
+		{":", "Command palette (:gce, :run, :jobs, :build, :gcs, :gke, :logs, :proj, :ro, :q)"},
 		{"p", "Switch GCP project / gcloud config"},
 		{"d", "Full-screen YAML describe (/ search, n/N next, y value, Y all)"},
 		{"l", "Live scoped Cloud Logging tail"},

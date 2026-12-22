@@ -28,6 +28,9 @@ func (p *Provider) ID() string        { return "gcs" }
 func (p *Provider) Name() string      { return "Cloud Storage" }
 func (p *Provider) Aliases() []string { return []string{"storage", "buckets", "gs"} }
 
+func (p *Provider) ParentPath(path string) string { return ParentPath(path) }
+func (p *Provider) FormatPath(path string) string { return "gs://" + path }
+
 func (p *Provider) Columns(path string) []resource.Column {
 	if path == "" {
 		return []resource.Column{

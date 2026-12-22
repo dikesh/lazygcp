@@ -9,8 +9,10 @@ LazyGCP talks directly to GCP REST APIs for instant browsing, filtering, YAML in
 - **Zero-config `gcloud` integration** — Reads `~/.config/gcloud` named configurations (`active_config`, project, account, region, zone, service account impersonation) and reuses cached OAuth2 tokens (~45m TTL) so listing never pays `gcloud` Python startup latency.
 - **Built-in GCP Services**
   - **Compute Engine (`:gce`)** — Aggregated VM list across all zones, IAP SSH handoff (`s`), start (`S`), stop (`x`), reset (`R`), delete (`D`).
-  - **Cloud Run (`:run`)** — Services across all regions (`locations/-`), revision & traffic summary, open URL (`o`), copy URL (`c`), delete (`D`).
-  - **Cloud Storage (`:gcs`)** — Bucket list with hierarchical prefix/object drill-down (`Enter` / `Backspace`), inline UTF-8 text preview (≤64 KiB), copy `gs://` URI (`c`), delete object (`D`).
+  - **Cloud Run (`:run`)** — Services across all regions (`locations/-`), revision & traffic summary, open URL (`o`), delete (`D`).
+  - **Cloud Run Jobs (`:jobs`)** — Jobs across all regions with execution drill-down (`Enter` / `Backspace`), execute job (`e`), cancel/delete execution (`x` / `D`), per-execution log tail (`l`), delete job (`D`).
+  - **Cloud Build (`:build`)** — Recent builds across all regions (`locations/-` with global fallback), open console log URL (`o`), retry (`R`), cancel active build (`x`), scoped build logs (`l`).
+  - **Cloud Storage (`:gcs`)** — Bucket list with hierarchical prefix/object drill-down (`Enter` / `Backspace`), inline UTF-8 text preview (≤64 KiB), delete object (`D`).
   - **GKE Clusters (`:gke`)** — Clusters across all regions/zones, `get-credentials` (`k`), optional `k9s` handoff (`K`).
   - **Cloud Logging (`:logs` & `l`)** — Project-wide recent logs tab plus resource-scoped live polling log viewer (`l` on any selected resource).
 - **Safety Guardrails**
@@ -61,11 +63,11 @@ go build -o lazygcp ./cmd/lazygcp
 |---|---|
 | `j` / `k` / `↑` / `↓` | Move cursor |
 | `g` / `G` / `Ctrl+u` / `Ctrl+d` | Top / bottom / half-page scroll |
-| `Tab` / `Shift+Tab` / `1`–`5` | Switch GCP service |
-| `Enter` | Drill into container (GCS bucket/prefix) or open YAML describe |
-| `Backspace` / `Esc` | Step up one GCS prefix level / clear active filter |
+| `Tab` / `Shift+Tab` / `1`–`7` | Switch GCP service |
+| `Enter` | Drill into container (GCS bucket/prefix, Cloud Run Job executions) or open YAML describe |
+| `Backspace` / `Esc` | Step up one drill-down level / clear active filter |
 | `/` | Multi-token substring filter across all table columns |
-| `:` | Command palette (`:gce`, `:run`, `:gcs`, `:gke`, `:logs`, `:proj`, `:ro`, `:q`) |
+| `:` | Command palette (`:gce`, `:run`, `:jobs`, `:build`, `:gcs`, `:gke`, `:logs`, `:proj`, `:ro`, `:q`) |
 | `p` | Switch GCP project or `gcloud` named configuration |
 | `d` | Full-screen syntax-highlighted YAML describe (`/` search, `n`/`N` matches, `y` yank line value, `Y` copy full YAML) |
 | `l` | Live scoped Cloud Logging viewer (`Space` pause/resume, `r` refresh) |

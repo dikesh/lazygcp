@@ -75,7 +75,7 @@ type Action struct {
 	Run       func(ctx context.Context, scope auth.Scope, item Item) (ActionResult, error)
 }
 
-// Provider is implemented by each GCP service (Compute, Cloud Run, GCS, GKE, Logs).
+// Provider is implemented by each GCP service (Compute, Cloud Run, Jobs, Build, GCS, GKE, Logs).
 type Provider interface {
 	ID() string
 	Name() string
@@ -84,6 +84,13 @@ type Provider interface {
 	List(ctx context.Context, scope auth.Scope, path string) ([]Item, error)
 	Describe(ctx context.Context, scope auth.Scope, item Item) (any, error)
 	Actions(scope auth.Scope, item Item) []Action
+}
+
+// PathNavigator is optionally implemented by drillable providers (e.g. GCS, Cloud Run Jobs)
+// to customize stepping up a level and formatting the breadcrumb badge.
+type PathNavigator interface {
+	ParentPath(path string) string
+	FormatPath(path string) string
 }
 
 // FormatCommand renders a command slice into a clean shell-copyable string.

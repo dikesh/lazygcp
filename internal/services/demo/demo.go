@@ -11,6 +11,7 @@ import (
 	"github.com/dikesh/lazygcp/internal/auth"
 	"github.com/dikesh/lazygcp/internal/resource"
 	"github.com/dikesh/lazygcp/internal/services/logs"
+	"github.com/dikesh/lazygcp/internal/services/storage"
 )
 
 // Projects returns sample projects for demo mode.
@@ -29,6 +30,8 @@ func NewProviders() ([]resource.Provider, logs.Fetcher) {
 	return []resource.Provider{
 		newDemoCompute(),
 		newDemoRun(),
+		newDemoRunJobs(),
+		newDemoCloudBuild(),
 		newDemoStorage(),
 		newDemoGKE(),
 		logs.NewProvider(logFetcher),
@@ -256,10 +259,12 @@ func (d *demoRun) Actions(_ auth.Scope, _ resource.Item) []resource.Action {
 
 type demoStorage struct{}
 
-func newDemoStorage() *demoStorage       { return &demoStorage{} }
-func (d *demoStorage) ID() string        { return "gcs" }
-func (d *demoStorage) Name() string      { return "Cloud Storage" }
-func (d *demoStorage) Aliases() []string { return []string{"storage", "buckets", "gs"} }
+func newDemoStorage() *demoStorage                   { return &demoStorage{} }
+func (d *demoStorage) ID() string                    { return "gcs" }
+func (d *demoStorage) Name() string                  { return "Cloud Storage" }
+func (d *demoStorage) Aliases() []string             { return []string{"storage", "buckets", "gs"} }
+func (d *demoStorage) ParentPath(path string) string { return storage.ParentPath(path) }
+func (d *demoStorage) FormatPath(path string) string { return "gs://" + path }
 
 func (d *demoStorage) Columns(path string) []resource.Column {
 	if path == "" {
@@ -345,6 +350,207 @@ func (d *demoStorage) Describe(_ context.Context, _ auth.Scope, item resource.It
 
 func (d *demoStorage) Actions(_ auth.Scope, _ resource.Item) []resource.Action {
 	return nil
+}
+
+type demoRunJobs struct{}
+
+func newDemoRunJobs() *demoRunJobs                { return &demoRunJobs{} }
+func (d *demoRunJobs) ID() string                 { return "jobs" }
+func (d *demoRunJobs) Name() string               { return "Cloud Run Jobs" }
+func (d *demoRunJobs) Aliases() []string          { return []string{"runjobs", "job", "crj"} }
+func (d *demoRunJobs) ParentPath(_ string) string { return "" }
+func (d *demoRunJobs) FormatPath(path string) string {
+	return "executions: " + resource.ShortName(path)
+}
+
+func (d *demoRunJobs) Columns(path string) []resource.Column {
+	if path != "" {
+		return []resource.Column{
+			{Title: "EXECUTION", MinWidth: 20, Weight: 4},
+			{Title: "TASKS", MinWidth: 10, Weight: 1},
+			{Title: "DURATION", MinWidth: 10, Weight: 1},
+			{Title: "STARTED", MinWidth: 18, Weight: 2},
+			{Title: "STATUS", MinWidth: 11, Weight: 1},
+		}
+	}
+	return []resource.Column{
+		{Title: "JOB", MinWidth: 20, Weight: 4},
+		{Title: "REGION", MinWidth: 12, Weight: 2},
+		{Title: "LAST EXEC", MinWidth: 14, Weight: 2},
+		{Title: "RUNS", MinWidth: 6, Weight: 1},
+		{Title: "STATUS", MinWidth: 11, Weight: 1},
+	}
+}
+
+func (d *demoRunJobs) List(_ context.Context, scope auth.Scope, path string) ([]resource.Item, error) {
+	if path != "" {
+		jobName := resource.ShortName(path)
+		return []resource.Item{
+			{
+				ID: path + "/executions/" + jobName + "-8f2ab", Name: jobName + "-8f2ab", Location: "asia-south1",
+				Status: "RUNNING", StatusTone: resource.ToneWarn,
+				Columns: []string{jobName + "-8f2ab", "2/4", "42s", "2026-12-22 14:58:10", "RUNNING"},
+				Summary: []resource.Field{
+					{Key: "Job", Value: jobName},
+					{Key: "Region", Value: "asia-south1"},
+					{Key: "Tasks", Value: "2 ok / 0 fail / 2 run (of 4)"},
+					{Key: "Duration", Value: "42s"},
+				},
+				LogFilter: fmt.Sprintf(`resource.type="cloud_run_job" AND labels."run.googleapis.com/execution_name"="%s-8f2ab"`, jobName),
+				GcloudCmd: []string{"gcloud", "run", "jobs", "executions", "describe", jobName + "-8f2ab", "--region=asia-south1", "--project=" + scope.Project},
+				Raw:       map[string]any{"name": jobName + "-8f2ab", "job": jobName, "status": "RUNNING", "taskCount": 4, "succeededCount": 2},
+				Meta:      map[string]string{"kind": "execution"},
+			},
+			{
+				ID: path + "/executions/" + jobName + "-7c10e", Name: jobName + "-7c10e", Location: "asia-south1",
+				Status: "SUCCEEDED", StatusTone: resource.ToneOK,
+				Columns: []string{jobName + "-7c10e", "4/4", "1m18s", "2026-12-22 06:00:02", "SUCCEEDED"},
+				Summary: []resource.Field{
+					{Key: "Job", Value: jobName},
+					{Key: "Region", Value: "asia-south1"},
+					{Key: "Tasks", Value: "4 ok / 0 fail / 0 run (of 4)"},
+					{Key: "Duration", Value: "1m18s"},
+				},
+				LogFilter: fmt.Sprintf(`resource.type="cloud_run_job" AND labels."run.googleapis.com/execution_name"="%s-7c10e"`, jobName),
+				GcloudCmd: []string{"gcloud", "run", "jobs", "executions", "describe", jobName + "-7c10e", "--region=asia-south1", "--project=" + scope.Project},
+				Raw:       map[string]any{"name": jobName + "-7c10e", "job": jobName, "status": "SUCCEEDED", "taskCount": 4, "succeededCount": 4},
+				Meta:      map[string]string{"kind": "execution"},
+			},
+		}, nil
+	}
+
+	j1 := fmt.Sprintf("projects/%s/locations/asia-south1/jobs/nightly-reconcile", scope.Project)
+	j2 := fmt.Sprintf("projects/%s/locations/europe-west1/jobs/invoice-backfill", scope.Project)
+	return []resource.Item{
+		{
+			ID: j1, Name: "nightly-reconcile", Location: "asia-south1", Status: "SUCCEEDED", StatusTone: resource.ToneOK,
+			Columns:     []string{"nightly-reconcile", "asia-south1", "7c10e", "48", "SUCCEEDED"},
+			IsContainer: true, NextPath: j1,
+			Summary: []resource.Field{
+				{Key: "Region", Value: "asia-south1"},
+				{Key: "Last Exec", Value: "nightly-reconcile-7c10e"},
+				{Key: "Executions", Value: "48"},
+				{Key: "Updated", Value: "2026-12-22 06:00:02"},
+			},
+			LogFilter: `resource.type="cloud_run_job" AND resource.labels.job_name="nightly-reconcile"`,
+			GcloudCmd: []string{"gcloud", "run", "jobs", "execute", "nightly-reconcile", "--region=asia-south1", "--project=" + scope.Project},
+			Raw:       map[string]any{"name": "nightly-reconcile", "region": "asia-south1", "executionCount": 48, "status": "SUCCEEDED"},
+			Meta:      map[string]string{"kind": "job"},
+		},
+		{
+			ID: j2, Name: "invoice-backfill", Location: "europe-west1", Status: "FAILED", StatusTone: resource.ToneErr,
+			Columns:     []string{"invoice-backfill", "europe-west1", "9a01f", "12", "FAILED"},
+			IsContainer: true, NextPath: j2,
+			Summary: []resource.Field{
+				{Key: "Region", Value: "europe-west1"},
+				{Key: "Last Exec", Value: "invoice-backfill-9a01f"},
+				{Key: "Executions", Value: "12"},
+				{Key: "Updated", Value: "2026-12-21 22:14:09"},
+			},
+			LogFilter: `resource.type="cloud_run_job" AND resource.labels.job_name="invoice-backfill"`,
+			GcloudCmd: []string{"gcloud", "run", "jobs", "execute", "invoice-backfill", "--region=europe-west1", "--project=" + scope.Project},
+			Raw:       map[string]any{"name": "invoice-backfill", "region": "europe-west1", "executionCount": 12, "status": "FAILED"},
+			Meta:      map[string]string{"kind": "job"},
+		},
+	}, nil
+}
+
+func (d *demoRunJobs) Describe(_ context.Context, _ auth.Scope, item resource.Item) (any, error) {
+	return item.Raw, nil
+}
+
+func (d *demoRunJobs) Actions(_ auth.Scope, item resource.Item) []resource.Action {
+	if item.Meta["kind"] == "execution" {
+		return nil
+	}
+	return []resource.Action{
+		{
+			Key:   "e",
+			Label: "Execute job",
+			Kind:  resource.ActionMutate,
+			GcloudCmd: func(sc auth.Scope, it resource.Item) []string {
+				return []string{"gcloud", "run", "jobs", "execute", it.Name, "--region=" + it.Location, "--project=" + sc.Project}
+			},
+			Run: func(_ context.Context, _ auth.Scope, it resource.Item) (resource.ActionResult, error) {
+				return resource.ActionResult{Message: "[demo] Triggered " + it.Name, Refresh: true}, nil
+			},
+		},
+	}
+}
+
+type demoCloudBuild struct{}
+
+func newDemoCloudBuild() *demoCloudBuild    { return &demoCloudBuild{} }
+func (d *demoCloudBuild) ID() string        { return "build" }
+func (d *demoCloudBuild) Name() string      { return "Cloud Build" }
+func (d *demoCloudBuild) Aliases() []string { return []string{"builds", "cb", "cloudbuild"} }
+func (d *demoCloudBuild) Columns(_ string) []resource.Column {
+	return []resource.Column{
+		{Title: "BUILD ID", MinWidth: 10, Weight: 1},
+		{Title: "SOURCE / TARGET", MinWidth: 22, Weight: 4},
+		{Title: "LOCATION", MinWidth: 12, Weight: 2},
+		{Title: "DURATION", MinWidth: 9, Weight: 1},
+		{Title: "CREATED", MinWidth: 18, Weight: 2},
+		{Title: "STATUS", MinWidth: 10, Weight: 1},
+	}
+}
+
+func (d *demoCloudBuild) List(_ context.Context, scope auth.Scope, _ string) ([]resource.Item, error) {
+	rows := []struct {
+		id, src, loc, dur, created, status, trigger string
+		tone                                        resource.StatusTone
+	}{
+		{"a91f4c02-7b21-4d19-8a01-9c22f1000001", "checkout-api@main", "asia-south1", "1m42s", "2026-12-22 14:40:12", "WORKING", "deploy-checkout-prod", resource.ToneWarn},
+		{"7d33e811-1c02-4a88-9b12-1e88a2000002", "webhook-relay@main", "global", "2m15s", "2026-12-22 12:15:04", "SUCCESS", "deploy-webhook-prod", resource.ToneOK},
+		{"4b09c512-9a14-4f22-b441-5a77c3000003", "invoice-pdf@feat/v2", "global", "54s", "2026-12-22 11:02:49", "FAILURE", "pr-check-invoice", resource.ToneErr},
+	}
+	items := make([]resource.Item, 0, len(rows))
+	for _, r := range rows {
+		sid := r.id[:8]
+		logURL := fmt.Sprintf("https://console.cloud.google.com/cloud-build/builds;region=%s/%s?project=%s", r.loc, r.id, scope.Project)
+		items = append(items, resource.Item{
+			ID:         r.id,
+			Name:       sid,
+			Location:   r.loc,
+			Status:     r.status,
+			StatusTone: r.tone,
+			Columns:    []string{sid, r.src, r.loc, r.dur, r.created, r.status},
+			Summary: []resource.Field{
+				{Key: "Build ID", Value: r.id},
+				{Key: "Location", Value: r.loc},
+				{Key: "Source", Value: r.src},
+				{Key: "Trigger", Value: r.trigger},
+				{Key: "Duration", Value: r.dur},
+				{Key: "Steps", Value: "4 steps"},
+				{Key: "Log URL", Value: logURL},
+			},
+			LogFilter: fmt.Sprintf(`resource.type="build" AND resource.labels.build_id="%s"`, r.id),
+			GcloudCmd: []string{"gcloud", "builds", "describe", r.id, "--project=" + scope.Project},
+			Raw:       map[string]any{"id": r.id, "source": r.src, "location": r.loc, "trigger": r.trigger, "status": r.status, "logUrl": logURL},
+			Meta:      map[string]string{"log_url": logURL},
+		})
+	}
+	return items, nil
+}
+
+func (d *demoCloudBuild) Describe(_ context.Context, _ auth.Scope, item resource.Item) (any, error) {
+	return item.Raw, nil
+}
+
+func (d *demoCloudBuild) Actions(_ auth.Scope, _ resource.Item) []resource.Action {
+	return []resource.Action{
+		{
+			Key:   "R",
+			Label: "Retry build",
+			Kind:  resource.ActionMutate,
+			GcloudCmd: func(sc auth.Scope, it resource.Item) []string {
+				return []string{"gcloud", "builds", "retry", it.ID, "--project=" + sc.Project}
+			},
+			Run: func(_ context.Context, _ auth.Scope, it resource.Item) (resource.ActionResult, error) {
+				return resource.ActionResult{Message: "[demo] Retried build " + it.Name, Refresh: true}, nil
+			},
+		},
+	}
 }
 
 type demoGKE struct{}
