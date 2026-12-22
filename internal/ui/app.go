@@ -8,7 +8,6 @@ import (
 
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textinput"
-	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
@@ -31,6 +30,28 @@ const (
 )
 
 const cacheTTL = 60 * time.Second
+
+var (
+	logSeverities = []string{"ALL", "INFO", "WARNING", "ERROR"}
+	logWindows    = []struct {
+		label string
+		dur   time.Duration
+	}{
+		{"15m", 15 * time.Minute},
+		{"1h", time.Hour},
+		{"6h", 6 * time.Hour},
+		{"24h", 24 * time.Hour},
+		{"7d", 7 * 24 * time.Hour},
+		{"ALL", 0},
+	}
+)
+
+const (
+	logInputNone = iota
+	logInputQuery
+	logInputFilter
+	logInputRange
+)
 
 type cacheEntry struct {
 	items     []resource.Item
@@ -81,28 +102,43 @@ type Model struct {
 	projInput   textinput.Model
 
 	// Describe YAML viewer state (line cursor, search, value yank)
-	descTitle     string
-	descRawYAML   string
-	descRawLines  []string
-	descHiLines   []string
-	descCursor    int
-	descOffset    int
-	descLoading   bool
-	descErr       error
-	descSearching bool
-	descSearchIn  textinput.Model
-	descMatches   []int
-	descMatchIdx  int
+	descTitle      string
+	descReturnMode viewMode
+	descRawYAML    string
+	descRawLines   []string
+	descHiLines    []string
+	descCursor     int
+	descOffset     int
+	descLoading    bool
+	descErr        error
+	descSearching  bool
+	descSearchIn   textinput.Model
+	descMatches    []int
+	descMatchIdx   int
 
-	// Live log viewer state
-	logVP      viewport.Model
-	logTitle   string
-	logFilter  string
-	logEntries []logs.Entry
-	logLoading bool
-	logPaused  bool
-	logErr     error
-	logPollSeq int
+	// Interactive Log Explorer state
+	logTitle        string
+	logBaseFilter   string
+	logExtraQuery   string
+	logActiveFilter string
+	logSevIdx       int
+	logWinIdx       int
+	logDesc         bool // false = chronological (oldest->newest, default), true = newest-first
+	logRange        logs.TimeRange
+	logEntries      []logs.Entry
+	logFiltered     []int
+	logCursor       int
+	logOffset       int
+	logNextToken    string
+	logLoading      bool
+	logLoadingMore  bool
+	logPaused       bool
+	logErr          error
+	logPollSeq      int
+	logInputMode    int
+	logQueryIn      textinput.Model
+	logFilterIn     textinput.Model
+	logRangeIn      textinput.Model
 
 	// Project switcher state
 	projects     []auth.ProjectInfo
@@ -137,9 +173,10 @@ type describeLoadedMsg struct {
 }
 
 type logsLoadedMsg struct {
-	seq     int
-	entries []logs.Entry
-	err     error
+	seq    int
+	append bool
+	page   logs.Page
+	err    error
 }
 
 type logsTickMsg struct {
@@ -196,29 +233,46 @@ func NewModel(cfg Config) Model {
 	dsi.Placeholder = "search YAML..."
 	dsi.CharLimit = 80
 
-	lvp := viewport.New()
-	lvp.SoftWrap = true
+	lqi := textinput.New()
+	lqi.Prompt = "query: "
+	lqi.Placeholder = `e.g. "timeout" OR jsonPayload.status>=500`
+	lqi.CharLimit = 240
+
+	lfi := textinput.New()
+	lfi.Prompt = "/ "
+	lfi.Placeholder = "filter loaded logs..."
+	lfi.CharLimit = 96
+
+	tzName, _ := time.Now().Zone()
+	lri := textinput.New()
+	lri.Prompt = fmt.Sprintf("range (%s): ", tzName)
+	lri.Placeholder = "15:30 .. 15:45  or  2026-12-22 15:30 .. 15:45 (or RFC3339 Z)"
+	lri.CharLimit = 80
 
 	return Model{
-		th:            th,
-		scope:         cfg.Scope,
-		configs:       cfg.Configs,
-		factory:       cfg.Factory,
-		providers:     cfg.Providers,
-		logFetch:      cfg.LogFetcher,
-		demoProjs:     cfg.DemoProjects,
-		width:         120,
-		height:        36,
-		paths:         make(map[string]string),
-		cache:         make(map[string]cacheEntry),
-		showInspector: true,
-		spin:          sp,
-		filterInput:   fi,
-		paletteIn:     pi,
-		confirmIn:     ci,
-		projInput:     pri,
-		descSearchIn:  dsi,
-		logVP:         lvp,
+		th:             th,
+		scope:          cfg.Scope,
+		configs:        cfg.Configs,
+		factory:        cfg.Factory,
+		providers:      cfg.Providers,
+		logFetch:       cfg.LogFetcher,
+		demoProjs:      cfg.DemoProjects,
+		width:          120,
+		height:         36,
+		paths:          make(map[string]string),
+		cache:          make(map[string]cacheEntry),
+		showInspector:  true,
+		descReturnMode: modeBrowse,
+		logWinIdx:      1, // default 1h lookback
+		spin:           sp,
+		filterInput:    fi,
+		paletteIn:      pi,
+		confirmIn:      ci,
+		projInput:      pri,
+		descSearchIn:   dsi,
+		logQueryIn:     lqi,
+		logFilterIn:    lfi,
+		logRangeIn:     lri,
 	}
 }
 
@@ -337,16 +391,34 @@ func (m *Model) fetchDescribe(item resource.Item) tea.Cmd {
 	}
 }
 
-func (m *Model) fetchLogs(seq int) tea.Cmd {
-	m.logLoading = true
+func (m Model) effectiveLogFilter() string {
+	sev := logSeverities[m.logSevIdx]
+	win := logWindows[m.logWinIdx].dur
+	return logs.BuildFilterWithRange(m.logBaseFilter, m.logExtraQuery, sev, win, m.logRange, time.Now())
+}
+
+func (m *Model) fetchLogs(seq int, pageToken string, appendPage bool) tea.Cmd {
+	var filter string
+	if appendPage {
+		m.logLoadingMore = true
+		// Cloud Logging requires the exact byte-for-byte filter from page 1 when using page_token.
+		filter = m.logActiveFilter
+	} else {
+		m.logLoading = true
+		filter = m.effectiveLogFilter()
+		m.logActiveFilter = filter
+	}
 	scope := m.scope
-	filter := m.logFilter
 	fetcher := m.logFetch
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		entries, err := fetcher.Fetch(ctx, scope, filter, 80)
-		return logsLoadedMsg{seq: seq, entries: entries, err: err}
+		page, err := fetcher.FetchPage(ctx, scope, logs.Query{
+			Filter:    filter,
+			PageSize:  60,
+			PageToken: pageToken,
+		})
+		return logsLoadedMsg{seq: seq, append: appendPage, page: page, err: err}
 	}
 }
 
@@ -431,27 +503,49 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case logsLoadedMsg:
-		if msg.seq != m.logPollSeq || m.mode != modeLogs {
+		if msg.seq != m.logPollSeq || (m.mode != modeLogs && m.descReturnMode != modeLogs) {
 			return m, nil
 		}
 		m.logLoading = false
-		m.logErr = msg.err
-		if msg.err == nil {
-			wasAtBottom := m.logVP.AtBottom() || len(m.logEntries) == 0
-			m.logEntries = msg.entries
-			m.renderLogEntries()
-			if wasAtBottom {
-				m.logVP.GotoBottom()
+		m.logLoadingMore = false
+		var toastCmd tea.Cmd
+		if msg.err != nil {
+			if msg.append && len(m.logEntries) > 0 {
+				toastCmd = m.setToast("Load older failed: "+ShortGCPError(msg.err, m.scope.Project), true)
+			} else {
+				m.logErr = msg.err
+			}
+		} else {
+			m.logErr = nil
+			prevLen := len(m.logEntries)
+			prevKey, hadSel := m.selectedLogKey()
+			prevRowDelta := m.logCursor - m.logOffset
+			wasAtLatest := !hadSel || (!m.logDesc && m.logCursor >= len(m.logFiltered)-1) || (m.logDesc && m.logCursor == 0)
+
+			if msg.append {
+				m.logEntries = append(m.logEntries, msg.page.Entries...)
+				m.logNextToken = msg.page.NextPageToken
+				toastCmd = m.setToast(fmt.Sprintf("Loaded %d older entries (live tail paused; Space to resume)", len(msg.page.Entries)), false)
+			} else {
+				m.logEntries = msg.page.Entries
+				m.logNextToken = msg.page.NextPageToken
+			}
+			m.applyLogFilter()
+
+			if !msg.append && (prevLen == 0 || wasAtLatest) {
+				m.jumpToLatestLog()
+			} else if hadSel {
+				m.anchorLogEntry(prevKey, prevRowDelta)
 			}
 		}
-		if !m.logPaused {
-			return m, m.scheduleLogPoll(m.logPollSeq)
+		if !m.logPaused && m.mode == modeLogs {
+			return m, tea.Batch(toastCmd, m.scheduleLogPoll(m.logPollSeq))
 		}
-		return m, nil
+		return m, toastCmd
 
 	case logsTickMsg:
-		if m.mode == modeLogs && !m.logPaused && msg.seq == m.logPollSeq && !m.logLoading {
-			return m, m.fetchLogs(msg.seq)
+		if m.mode == modeLogs && !m.logPaused && msg.seq == m.logPollSeq && !m.logLoading && !m.logLoadingMore {
+			return m, m.fetchLogs(msg.seq, "", false)
 		}
 		return m, nil
 
@@ -464,7 +558,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case actionDoneMsg:
 		if msg.err != nil {
-			return m, m.setToast(msg.err.Error(), true)
+			return m, m.setToast(ShortGCPError(msg.err, m.scope.Project), true)
 		}
 		var cmds []tea.Cmd
 		if msg.res.Clipboard != "" {
@@ -492,16 +586,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) resizeComponents() {
-	vpW := max(20, m.width-4)
-	m.logVP.SetWidth(vpW)
-	m.logVP.SetHeight(max(4, m.height-5))
 	m.filterInput.SetWidth(min(44, max(20, m.width-34)))
 	m.paletteIn.SetWidth(min(50, max(20, m.width-34)))
 	m.confirmIn.SetWidth(min(50, max(20, m.width-16)))
 	m.projInput.SetWidth(min(54, max(24, m.width-16)))
 	m.descSearchIn.SetWidth(min(44, max(20, m.width-24)))
+	m.logQueryIn.SetWidth(min(64, max(20, m.width-32)))
+	m.logFilterIn.SetWidth(min(44, max(20, m.width-34)))
+	m.logRangeIn.SetWidth(min(56, max(22, m.width-36)))
 	m.ensureCursorVisible()
 	m.ensureDescCursorVisible()
+	m.ensureLogCursorVisible()
 }
 
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -628,6 +723,7 @@ func (m Model) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.tableOffset = 0
 			return m, m.fetchActive(false)
 		}
+		m.descReturnMode = modeBrowse
 		m.mode = modeDescribe
 		m.resizeComponents()
 		return m, m.fetchDescribe(item)
@@ -636,27 +732,44 @@ func (m Model) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if !ok {
 			return m, nil
 		}
+		m.descReturnMode = modeBrowse
 		m.mode = modeDescribe
 		m.resizeComponents()
 		return m, m.fetchDescribe(item)
 	case "l":
+		return m.openLogExplorer()
+	case "f", "s", "t", "T":
+		if m.activeProvider().ID() == "logs" {
+			next, openCmd := m.openLogExplorer()
+			lm := next.(Model)
+			switch msg.String() {
+			case "f":
+				lm.logInputMode = logInputQuery
+				return lm, tea.Batch(openCmd, lm.logQueryIn.Focus())
+			case "T":
+				lm.logInputMode = logInputRange
+				return lm, tea.Batch(openCmd, lm.logRangeIn.Focus())
+			case "s":
+				lm.logSevIdx = (lm.logSevIdx + 1) % len(logSeverities)
+				lm.logPollSeq++
+				return lm, lm.fetchLogs(lm.logPollSeq, "", false)
+			case "t":
+				lm.logWinIdx = (lm.logWinIdx + 1) % len(logWindows)
+				lm.logPollSeq++
+				return lm, lm.fetchLogs(lm.logPollSeq, "", false)
+			}
+		}
+		// Fall through to provider-specific actions (e.g. `s` SSH on Compute Engine).
 		item, ok := m.selectedItem()
 		if !ok {
 			return m, nil
 		}
-		m.mode = modeLogs
-		m.logPollSeq++
-		m.logPaused = false
-		m.logEntries = nil
-		m.logErr = nil
-		m.logFilter = item.LogFilter
-		if m.logFilter == "" {
-			m.logFilter = "severity>=INFO"
+		for _, act := range m.activeProvider().Actions(m.scope, item) {
+			if act.Key == msg.String() {
+				return m.triggerAction(act, item)
+			}
 		}
-		m.logTitle = fmt.Sprintf("Logs: %s (%s)", item.Name, m.activeProvider().Name())
-		m.resizeComponents()
-		m.logVP.SetContent(m.th.metaText.Render("Streaming logs..."))
-		return m, m.fetchLogs(m.logPollSeq)
+		return m, nil
 	case "y":
 		item, ok := m.selectedItem()
 		if !ok || len(item.GcloudCmd) == 0 {
@@ -887,10 +1000,10 @@ func (m Model) handleDescribeKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.descMatches = nil
 			return m, nil
 		}
-		m.mode = modeBrowse
+		m.mode = m.descReturnMode
 		return m, nil
 	case "q", "d":
-		m.mode = modeBrowse
+		m.mode = m.descReturnMode
 		return m, nil
 	case "/":
 		m.descSearching = true
@@ -956,45 +1069,369 @@ func (m Model) handleDescribeKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) openLogExplorer() (tea.Model, tea.Cmd) {
+	if m.activeProvider().ID() == "logs" {
+		m.logBaseFilter = ""
+		m.logSevIdx = 1 // INFO+ for project-wide logs
+		m.logTitle = "Project Logs (" + m.scope.Project + ")"
+	} else {
+		item, ok := m.selectedItem()
+		if !ok {
+			return m, nil
+		}
+		m.logBaseFilter = item.LogFilter
+		m.logSevIdx = 0 // ALL severities for a scoped resource
+		m.logTitle = fmt.Sprintf("%s (%s)", item.Name, m.activeProvider().Name())
+	}
+	m.mode = modeLogs
+	m.logPollSeq++
+	m.logPaused = false
+	m.logEntries = nil
+	m.logFiltered = nil
+	m.logCursor = 0
+	m.logOffset = 0
+	m.logNextToken = ""
+	m.logExtraQuery = ""
+	m.logActiveFilter = ""
+	m.logWinIdx = 1 // 1h
+	m.logRange = logs.TimeRange{}
+	m.logErr = nil
+	m.logInputMode = logInputNone
+	m.logQueryIn.Reset()
+	m.logFilterIn.Reset()
+	m.logRangeIn.Reset()
+	m.resizeComponents()
+	return m, m.fetchLogs(m.logPollSeq, "", false)
+}
+
+func (m Model) logBodyHeight() int {
+	// header(2) + border(2) + col header(2) + footer(1) = 7
+	return max(4, m.height-7)
+}
+
+func (m *Model) applyLogFilter() {
+	q := strings.TrimSpace(m.logFilterIn.Value())
+	tokens := strings.Fields(strings.ToLower(q))
+	m.logFiltered = m.logFiltered[:0]
+
+	matches := func(e logs.Entry) bool {
+		if len(tokens) == 0 {
+			return true
+		}
+		hay := strings.ToLower(e.Timestamp + " " + e.Severity + " " + e.Resource + " " + e.Message)
+		for _, tok := range tokens {
+			if !strings.Contains(hay, tok) {
+				return false
+			}
+		}
+		return true
+	}
+
+	if m.logDesc {
+		// Newest-first (API order)
+		for i := range m.logEntries {
+			if matches(m.logEntries[i]) {
+				m.logFiltered = append(m.logFiltered, i)
+			}
+		}
+	} else {
+		// Chronological (oldest -> newest)
+		for i := len(m.logEntries) - 1; i >= 0; i-- {
+			if matches(m.logEntries[i]) {
+				m.logFiltered = append(m.logFiltered, i)
+			}
+		}
+	}
+	if m.logCursor >= len(m.logFiltered) {
+		m.logCursor = max(0, len(m.logFiltered)-1)
+	}
+	m.ensureLogCursorVisible()
+}
+
+func (m Model) selectedLogKey() (string, bool) {
+	e, ok := m.selectedLogEntry()
+	if !ok {
+		return "", false
+	}
+	return e.InsertID + "@" + e.Timestamp, true
+}
+
+func (m *Model) jumpToLatestLog() {
+	if len(m.logFiltered) == 0 {
+		m.logCursor = 0
+		m.logOffset = 0
+		return
+	}
+	if m.logDesc {
+		m.logCursor = 0
+	} else {
+		m.logCursor = len(m.logFiltered) - 1
+	}
+	m.ensureLogCursorVisible()
+}
+
+func (m *Model) anchorLogEntry(key string, rowDelta int) {
+	for i, idx := range m.logFiltered {
+		e := m.logEntries[idx]
+		if e.InsertID+"@"+e.Timestamp == key {
+			m.logCursor = i
+			m.logOffset = max(0, i-max(0, rowDelta))
+			m.ensureLogCursorVisible()
+			return
+		}
+	}
+	m.ensureLogCursorVisible()
+}
+
+func (m *Model) ensureLogCursorVisible() {
+	rows := m.logBodyHeight()
+	if rows <= 0 {
+		return
+	}
+	if m.logCursor < m.logOffset {
+		m.logOffset = m.logCursor
+	}
+	if m.logCursor >= m.logOffset+rows {
+		m.logOffset = m.logCursor - rows + 1
+	}
+	maxOff := max(0, len(m.logFiltered)-rows)
+	if m.logOffset > maxOff {
+		m.logOffset = maxOff
+	}
+}
+
+func (m Model) selectedLogEntry() (logs.Entry, bool) {
+	if len(m.logFiltered) == 0 || m.logCursor < 0 || m.logCursor >= len(m.logFiltered) {
+		return logs.Entry{}, false
+	}
+	return m.logEntries[m.logFiltered[m.logCursor]], true
+}
+
 func (m Model) handleLogsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.logInputMode == logInputQuery {
+		switch msg.String() {
+		case "esc":
+			m.logInputMode = logInputNone
+			m.logQueryIn.Blur()
+			return m, nil
+		case "enter":
+			m.logExtraQuery = strings.TrimSpace(m.logQueryIn.Value())
+			m.logInputMode = logInputNone
+			m.logQueryIn.Blur()
+			m.logPollSeq++
+			m.logCursor = 0
+			m.logOffset = 0
+			m.logNextToken = ""
+			return m, m.fetchLogs(m.logPollSeq, "", false)
+		}
+		var cmd tea.Cmd
+		m.logQueryIn, cmd = m.logQueryIn.Update(msg)
+		return m, cmd
+	}
+
+	if m.logInputMode == logInputFilter {
+		switch msg.String() {
+		case "esc":
+			m.logFilterIn.Reset()
+			m.logInputMode = logInputNone
+			m.logFilterIn.Blur()
+			m.applyLogFilter()
+			return m, nil
+		case "enter":
+			m.logInputMode = logInputNone
+			m.logFilterIn.Blur()
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.logFilterIn, cmd = m.logFilterIn.Update(msg)
+		m.applyLogFilter()
+		return m, cmd
+	}
+
+	if m.logInputMode == logInputRange {
+		switch msg.String() {
+		case "esc":
+			m.logInputMode = logInputNone
+			m.logRangeIn.Blur()
+			return m, nil
+		case "enter":
+			raw := strings.TrimSpace(m.logRangeIn.Value())
+			if raw == "" {
+				m.logRange = logs.TimeRange{}
+				m.logInputMode = logInputNone
+				m.logRangeIn.Blur()
+				m.logPollSeq++
+				m.logCursor = 0
+				m.logOffset = 0
+				m.logNextToken = ""
+				return m, tea.Batch(m.setToast("Cleared custom range (using window "+logWindows[m.logWinIdx].label+")", false), m.fetchLogs(m.logPollSeq, "", false))
+			}
+			tr, err := logs.ParseTimeRange(raw, time.Now())
+			if err != nil {
+				return m, m.setToast(err.Error(), true)
+			}
+			m.logRange = tr
+			m.logPaused = true // historical window; user can Space to resume
+			m.logInputMode = logInputNone
+			m.logRangeIn.Blur()
+			m.logPollSeq++
+			m.logCursor = 0
+			m.logOffset = 0
+			m.logNextToken = ""
+			tz, _ := time.Now().Zone()
+			return m, tea.Batch(m.setToast("Range set: "+logs.FormatTimeRange(tr, time.Local)+" "+tz, false), m.fetchLogs(m.logPollSeq, "", false))
+		}
+		var cmd tea.Cmd
+		m.logRangeIn, cmd = m.logRangeIn.Update(msg)
+		return m, cmd
+	}
+
 	switch msg.String() {
-	case "esc", "q":
+	case "esc":
+		if m.logFilterIn.Value() != "" {
+			m.logFilterIn.Reset()
+			m.applyLogFilter()
+			return m, nil
+		}
 		m.mode = modeBrowse
 		m.logPollSeq++
 		return m, nil
-	case " ":
-		m.logPaused = !m.logPaused
-		if !m.logPaused {
-			return m, m.fetchLogs(m.logPollSeq)
+	case "q":
+		m.mode = modeBrowse
+		m.logPollSeq++
+		return m, nil
+	case "j", "down":
+		if m.logCursor < len(m.logFiltered)-1 {
+			m.logCursor++
+			m.ensureLogCursorVisible()
 		}
 		return m, nil
+	case "k", "up":
+		if m.logCursor > 0 {
+			m.logCursor--
+			m.ensureLogCursorVisible()
+		}
+		return m, nil
+	case "ctrl+d", "pgdown":
+		step := max(1, m.logBodyHeight()/2)
+		m.logCursor = min(max(0, len(m.logFiltered)-1), m.logCursor+step)
+		m.ensureLogCursorVisible()
+		return m, nil
+	case "ctrl+u", "pgup":
+		step := max(1, m.logBodyHeight()/2)
+		m.logCursor = max(0, m.logCursor-step)
+		m.ensureLogCursorVisible()
+		return m, nil
+	case "g", "home":
+		m.logCursor = 0
+		m.ensureLogCursorVisible()
+		return m, nil
+	case "G", "end":
+		if len(m.logFiltered) > 0 {
+			m.logCursor = len(m.logFiltered) - 1
+			m.ensureLogCursorVisible()
+		}
+		return m, nil
+	case "enter", "d":
+		entry, ok := m.selectedLogEntry()
+		if !ok {
+			return m, nil
+		}
+		rawObj := entry.Raw
+		if rawObj == nil {
+			rawObj = entry
+		}
+		raw, hi, err := FormatYAML(rawObj, m.th)
+		m.descTitle = fmt.Sprintf("Log Entry / %s (%s)", entry.Resource, logs.ShortTimestamp(entry.Timestamp))
+		m.descReturnMode = modeLogs
+		m.descLoading = false
+		m.descErr = err
+		m.descRawYAML = raw
+		m.descRawLines = strings.Split(raw, "\n")
+		m.descHiLines = strings.Split(hi, "\n")
+		m.descCursor = 0
+		m.descOffset = 0
+		m.descSearchIn.Reset()
+		m.descSearching = false
+		m.descMatches = nil
+		m.mode = modeDescribe
+		return m, nil
+	case "s":
+		m.logSevIdx = (m.logSevIdx + 1) % len(logSeverities)
+		m.logPollSeq++
+		m.logCursor = 0
+		m.logOffset = 0
+		m.logNextToken = ""
+		return m, m.fetchLogs(m.logPollSeq, "", false)
+	case "t":
+		m.logRange = logs.TimeRange{}
+		m.logWinIdx = (m.logWinIdx + 1) % len(logWindows)
+		m.logPollSeq++
+		m.logCursor = 0
+		m.logOffset = 0
+		m.logNextToken = ""
+		return m, m.fetchLogs(m.logPollSeq, "", false)
+	case "T":
+		m.logInputMode = logInputRange
+		if !m.logRange.IsZero() {
+			m.logRangeIn.SetValue(logs.FormatTimeRange(m.logRange, time.Local))
+			m.logRangeIn.CursorEnd()
+		}
+		return m, m.logRangeIn.Focus()
+	case "o":
+		prevKey, hadSel := m.selectedLogKey()
+		m.logDesc = !m.logDesc
+		m.applyLogFilter()
+		if hadSel {
+			m.anchorLogEntry(prevKey, m.logBodyHeight()/2)
+		} else {
+			m.jumpToLatestLog()
+		}
+		label := "Chronological (oldest → newest)"
+		if m.logDesc {
+			label = "Newest first"
+		}
+		return m, m.setToast("Order: "+label, false)
+	case "f":
+		m.logInputMode = logInputQuery
+		m.logQueryIn.SetValue(m.logExtraQuery)
+		m.logQueryIn.CursorEnd()
+		return m, m.logQueryIn.Focus()
+	case "/":
+		m.logInputMode = logInputFilter
+		return m, m.logFilterIn.Focus()
+	case "m":
+		if m.logNextToken == "" {
+			return m, m.setToast("No older log entries available", false)
+		}
+		if m.logLoadingMore || m.logLoading {
+			return m, nil
+		}
+		m.logPaused = true
+		return m, m.fetchLogs(m.logPollSeq, m.logNextToken, true)
+	case "space", " ":
+		m.logPaused = !m.logPaused
+		m.logPollSeq++
+		if !m.logPaused {
+			m.logNextToken = ""
+			return m, tea.Batch(m.setToast("Live tail resumed", false), m.fetchLogs(m.logPollSeq, "", false))
+		}
+		m.logLoading = false
+		return m, m.setToast("Live tail paused", false)
 	case "r":
-		return m, m.fetchLogs(m.logPollSeq)
-	case "g":
-		m.logVP.GotoTop()
-		return m, nil
-	case "G":
-		m.logVP.GotoBottom()
-		return m, nil
+		m.logPollSeq++
+		m.logNextToken = ""
+		return m, m.fetchLogs(m.logPollSeq, "", false)
+	case "y":
+		f := m.logActiveFilter
+		if f == "" {
+			f = m.effectiveLogFilter()
+		}
+		cmd := []string{"gcloud", "logging", "read", f, "--project=" + m.scope.Project, "--limit=60"}
+		cmdStr := resource.FormatCommand(cmd)
+		return m, tea.Batch(tea.SetClipboard(cmdStr), m.setToast("Copied gcloud logging read command", false))
 	}
-	var cmd tea.Cmd
-	m.logVP, cmd = m.logVP.Update(msg)
-	return m, cmd
-}
-
-func (m *Model) renderLogEntries() {
-	if len(m.logEntries) == 0 {
-		m.logVP.SetContent(m.th.metaText.Render("No matching log entries found for:\n  " + m.logFilter))
-		return
-	}
-	lines := make([]string, len(m.logEntries))
-	for i, e := range m.logEntries {
-		ts := m.th.metaText.Render(logs.ShortTimestamp(e.Timestamp))
-		sev := m.th.statusStyle(logs.SeverityTone(e.Severity)).Bold(true).Render(PadCell(e.Severity, 7))
-		res := m.th.fieldKey.Render(e.Resource)
-		lines[i] = fmt.Sprintf("%s %s %s  %s", ts, sev, res, e.Message)
-	}
-	m.logVP.SetContent(strings.Join(lines, "\n"))
+	return m, nil
 }
 
 func (m *Model) filterProjects() {
@@ -1307,12 +1744,6 @@ func (m Model) renderActionsBox(boxW, boxH, innerW int) string {
 	maxLines := max(2, boxH-2)
 	lines := []string{m.th.tableHeader.Render("ACTIONS")}
 
-	item, ok := m.selectedItem()
-	if !ok {
-		lines = append(lines, m.th.metaText.Render("No selection"))
-		return m.th.pane.Width(boxW).Height(boxH).Padding(0, 1).Render(strings.Join(lines, "\n"))
-	}
-
 	addAction := func(key, label string, danger bool) {
 		if len(lines) >= maxLines {
 			return
@@ -1325,12 +1756,36 @@ func (m Model) renderActionsBox(boxW, boxH, innerW int) string {
 		lines = append(lines, ks.Render(badge)+" "+m.th.fieldVal.Render(TruncateCell(label, max(6, innerW-len(badge)-1))))
 	}
 
+	isLogsTab := m.activeProvider().ID() == "logs"
+	item, ok := m.selectedItem()
+	if !ok {
+		if isLogsTab {
+			addAction("l", "Log Explorer", false)
+			addAction("f", "Query filter", false)
+			addAction("T", "Time range", false)
+			addAction("s", "Severity filter", false)
+		} else {
+			lines = append(lines, m.th.metaText.Render("No selection"))
+		}
+		return m.th.pane.Width(boxW).Height(boxH).Padding(0, 1).Render(strings.Join(lines, "\n"))
+	}
+
+	if isLogsTab {
+		addAction("l", "Log Explorer", false)
+		addAction("f", "Query filter", false)
+		addAction("T", "Time range", false)
+		addAction("s", "Severity filter", false)
+		addAction("d", "Describe YAML", false)
+		addAction("y", "Copy gcloud cmd", false)
+		return m.th.pane.Width(boxW).Height(boxH).Padding(0, 1).Render(strings.Join(lines, "\n"))
+	}
+
 	if item.IsContainer {
 		addAction("↵", "Open "+item.Name, false)
 	}
 	addAction("d", "Describe YAML", false)
 	if item.LogFilter != "" {
-		addAction("l", "Tail logs", false)
+		addAction("l", "Log Explorer", false)
 	}
 	if len(item.GcloudCmd) > 0 {
 		addAction("y", "Copy gcloud cmd", false)
@@ -1389,8 +1844,7 @@ func (m Model) renderTable(width, bodyRows int) string {
 		return titleLine + "\n" + header + "\n" + sep + "\n\n  " + m.spin.View() + " Loading " + m.activeProvider().Name() + "..."
 	}
 	if m.loadErr != nil && len(m.items) == 0 {
-		return titleLine + "\n" + header + "\n" + sep + "\n\n  " + m.th.toastErr.Render("Error: "+m.loadErr.Error()) +
-			"\n  " + m.th.metaText.Render("Press `r` to retry or `p` to switch project.")
+		return titleLine + "\n" + header + "\n" + sep + "\n" + RenderErrorBlock(m.loadErr, m.scope.Project, width, bodyRows, m.th)
 	}
 	if len(m.filtered) == 0 {
 		msg := "No resources found."
@@ -1557,7 +2011,7 @@ func (m Model) viewDescribe() string {
 	case m.descLoading:
 		content = m.spin.View() + " " + m.th.metaText.Render("Loading resource details...")
 	case m.descErr != nil:
-		content = m.th.toastErr.Render("Error loading details: " + m.descErr.Error())
+		content = RenderErrorBlock(m.descErr, m.scope.Project, innerW, rows, m.th)
 	case len(m.descRawLines) == 0:
 		content = m.th.metaText.Render("(empty)")
 	default:
@@ -1629,22 +2083,127 @@ func (m Model) viewDescribe() string {
 
 func (m Model) viewLogs() string {
 	state := m.th.statusStyle(resource.ToneOK).Render("● LIVE")
-	if m.logPaused {
+	switch {
+	case m.logLoadingMore:
+		state = m.spin.View() + " " + m.th.metaText.Render("loading older")
+	case m.logLoading:
+		state = m.spin.View() + " " + m.th.metaText.Render("querying")
+	case m.logPaused:
 		state = m.th.statusStyle(resource.ToneWarn).Render("❚❚ PAUSED")
-	} else if m.logLoading {
-		state = m.spin.View() + " " + m.th.metaText.Render("polling")
 	}
-	hdr := m.th.brandBadge.Render("LOGS") + "  " + m.th.projectName.Render(m.logTitle) + "  " + state
-	sub := m.th.metaText.Render("filter: " + TruncateCell(m.logFilter, max(20, m.width-14)))
-	top := lipgloss.NewStyle().Padding(0, 1).Render(hdr + "\n" + sub)
 
-	content := m.logVP.View()
-	if m.logErr != nil {
-		content = m.th.toastErr.Render("Log query failed: " + m.logErr.Error())
+	sevChip := m.th.envBadge.Render("SEV:" + logSeverities[m.logSevIdx])
+	winChip := m.th.envBadge.Render("WIN:" + logWindows[m.logWinIdx].label)
+	if !m.logRange.IsZero() {
+		tz, _ := time.Now().Zone()
+		winChip = m.th.envBadge.Render("RANGE:" + logs.FormatTimeRange(m.logRange, time.Local) + " " + tz)
 	}
-	box := m.th.paneFocused.Width(max(24, m.width)).Height(max(6, m.height-3)).Padding(0, 1).Render(content)
-	hints := fmt.Sprintf("%s pause/resume  %s refresh  %s bottom  %s back", m.th.keyHint.Render("Space"), m.th.keyHint.Render("r"), m.th.keyHint.Render("G"), m.th.keyHint.Render("Esc"))
-	bot := lipgloss.NewStyle().Padding(0, 1).Render(m.th.metaText.Render(hints))
+	ordChip := m.th.envBadge.Render("ORD:↑")
+	if m.logDesc {
+		ordChip = m.th.envBadge.Render("ORD:↓")
+	}
+	countChip := m.th.metaText.Render(fmt.Sprintf("(%d)", len(m.logFiltered)))
+	if len(m.logFiltered) > 0 {
+		countChip = m.th.metaText.Render(fmt.Sprintf("(%d/%d)", m.logCursor+1, len(m.logFiltered)))
+	}
+	moreChip := ""
+	if m.logNextToken != "" {
+		moreChip = "  " + m.th.keyHint.Render("[m] older")
+	}
+
+	hdr := m.th.brandBadge.Render("LOGS") + "  " + m.th.projectName.Render(m.logTitle) + "  " + state + "  " + sevChip + " " + winChip + " " + ordChip + " " + countChip + moreChip
+	eff := m.logActiveFilter
+	if eff == "" {
+		eff = m.effectiveLogFilter()
+	}
+	if eff == "" {
+		eff = "(all project logs)"
+	}
+	sub := m.th.metaText.Render("query: " + TruncateCell(eff, max(20, m.width-12)))
+	top := lipgloss.NewStyle().Padding(0, 1).Render(TruncateCell(hdr, max(20, m.width-2)) + "\n" + sub)
+
+	innerW := max(24, m.width-4)
+	rows := m.logBodyHeight()
+	tsW, sevW := 19, 7
+	resW := min(24, max(14, innerW/5))
+	msgW := max(14, innerW-tsW-sevW-resW-7)
+
+	hdrRow := "  " +
+		m.th.tableHeader.Render(PadCell("TIMESTAMP", tsW)) + " " +
+		m.th.tableHeader.Render(PadCell("SEV", sevW)) + " " +
+		m.th.tableHeader.Render(PadCell("RESOURCE", resW)) + " " +
+		m.th.tableHeader.Render(PadCell("MESSAGE", msgW))
+	sepRow := lipgloss.NewStyle().Foreground(m.th.border).Render(strings.Repeat("─", innerW))
+
+	var body string
+	switch {
+	case m.logErr != nil:
+		body = RenderErrorBlock(m.logErr, m.scope.Project, innerW, rows, m.th)
+	case m.logLoading && len(m.logEntries) == 0:
+		body = m.spin.View() + " " + m.th.metaText.Render("Querying Cloud Logging...")
+	case len(m.logFiltered) == 0:
+		body = m.th.metaText.Render("No matching entries. Try `s` (severity), `t` (time window), or `f` (query).")
+	default:
+		end := min(len(m.logFiltered), m.logOffset+rows)
+		lines := make([]string, 0, end-m.logOffset)
+		for i := m.logOffset; i < end; i++ {
+			e := m.logEntries[m.logFiltered[i]]
+			ts := PadCell(logs.ShortTimestamp(e.Timestamp), tsW)
+			sev := PadCell(e.Severity, sevW)
+			res := PadCell(e.Resource, resW)
+			msg := PadCell(logs.OneLine(e.Message), msgW)
+			if i == m.logCursor {
+				row := m.th.rowSelected.Render(ts + " " + sev + " " + res + " " + msg)
+				lines = append(lines, m.th.actionKey.Render("▌ ")+row)
+			} else {
+				line := "  " +
+					m.th.metaText.Render(ts) + " " +
+					m.th.statusStyle(logs.SeverityTone(e.Severity)).Bold(true).Render(sev) + " " +
+					m.th.fieldKey.Render(res) + " " +
+					m.th.fieldVal.Render(msg)
+				lines = append(lines, line)
+			}
+		}
+		body = strings.Join(lines, "\n")
+	}
+
+	box := m.th.paneFocused.Width(max(24, m.width)).Height(max(6, m.height-3)).Padding(0, 1).Render(hdrRow + "\n" + sepRow + "\n" + body)
+
+	var bot string
+	switch m.logInputMode {
+	case logInputQuery:
+		right := fmt.Sprintf("%s run query  %s cancel", m.th.keyHint.Render("Enter"), m.th.keyHint.Render("Esc"))
+		bot = m.renderFooterRow(m.logQueryIn.View(), right)
+	case logInputFilter:
+		right := fmt.Sprintf("%s apply  %s clear", m.th.keyHint.Render("Enter"), m.th.keyHint.Render("Esc"))
+		bot = m.renderFooterRow(m.logFilterIn.View(), right)
+	case logInputRange:
+		right := fmt.Sprintf("%s apply (blank clears)  %s cancel", m.th.keyHint.Render("Enter"), m.th.keyHint.Render("Esc"))
+		if m.toastErr && m.toastText != "" {
+			right = m.th.toastErr.Render("✖ " + m.toastText)
+		}
+		bot = m.renderFooterRow(m.logRangeIn.View(), right)
+	default:
+		var left string
+		if m.toastText != "" {
+			if m.toastErr {
+				left = m.th.toastErr.Render("✖ " + m.toastText)
+			} else {
+				left = m.th.toastOK.Render("✓ " + m.toastText)
+			}
+		} else {
+			left = m.th.metaText.Render("Enter YAML")
+		}
+		if q := m.logFilterIn.Value(); q != "" {
+			left += "   " + m.th.envBadge.Render("/ "+q) + " " + m.th.metaText.Render("(Esc clear)")
+		}
+		right := fmt.Sprintf("%s sev  %s win  %s range  %s order  %s query  %s filter  %s older  %s pause  %s copy  %s back",
+			m.th.keyHint.Render("s"), m.th.keyHint.Render("t"), m.th.keyHint.Render("T"),
+			m.th.keyHint.Render("o"), m.th.keyHint.Render("f"), m.th.keyHint.Render("/"),
+			m.th.keyHint.Render("m"), m.th.keyHint.Render("Space"), m.th.keyHint.Render("y"), m.th.keyHint.Render("Esc"))
+		bot = m.renderFooterRow(left, right)
+	}
+
 	return lipgloss.JoinVertical(lipgloss.Left, top, box, bot)
 }
 

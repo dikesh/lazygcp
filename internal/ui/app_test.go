@@ -3,6 +3,7 @@ package ui
 import (
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -218,5 +219,124 @@ func TestDescribeSearchAndYank(t *testing.T) {
 	m = next.(Model)
 	if m.toastText != "Copied value" {
 		t.Fatalf("expected toast 'Copied value', got %q", m.toastText)
+	}
+}
+
+func TestLogExplorerControlsAndInspectReturn(t *testing.T) {
+	providers, logFetcher := demo.NewProviders()
+	m := NewModel(Config{
+		Scope:        auth.Scope{Project: "prod-payments-eu", Demo: true},
+		Providers:    providers,
+		LogFetcher:   logFetcher,
+		DemoProjects: demo.Projects(),
+	})
+
+	var next tea.Model = m
+	next, _ = next.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	m = next.(Model)
+
+	// Switch to :logs and press `l` to open Project Log Explorer (works even with no rows loaded yet).
+	next, _ = m.runPaletteCommand("logs")
+	m = next.(Model)
+	next, cmd := m.Update(tea.KeyPressMsg{Code: 'l', Text: "l"})
+	m = next.(Model)
+	if m.mode != modeLogs {
+		t.Fatalf("expected modeLogs, got %v", m.mode)
+	}
+	next, _ = m.Update(cmd())
+	m = next.(Model)
+	if len(m.logEntries) != 5 || m.logNextToken != "page-2" {
+		t.Fatalf("expected 5 page-1 entries + page-2 token, got %d / %q", len(m.logEntries), m.logNextToken)
+	}
+	// Default order is chronological (oldest -> newest) with cursor landing on the latest entry at bottom.
+	if m.logDesc || m.logCursor != 4 {
+		t.Fatalf("expected chronological default with cursor at latest (4), got desc=%v cursor=%d", m.logDesc, m.logCursor)
+	}
+	latestEntry, _ := m.selectedLogEntry()
+
+	// Press `m` to load older page -> must reuse exact page-1 filter, prepend older rows above, and keep cursor anchored on latestEntry.
+	page1Filter := m.logActiveFilter
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'm', Text: "m"})
+	m = next.(Model)
+	next, _ = m.Update(cmd())
+	m = next.(Model)
+	if !m.logPaused || len(m.logEntries) != 7 || m.logNextToken != "" {
+		t.Fatalf("expected paused=true, 7 entries, empty token; got paused=%v n=%d tok=%q", m.logPaused, len(m.logEntries), m.logNextToken)
+	}
+	if m.logEntries[5].Raw.(map[string]any)["filter"] != page1Filter {
+		t.Fatalf("expected page 2 to reuse exact page-1 filter %q, got %q", page1Filter, m.logEntries[5].Raw.(map[string]any)["filter"])
+	}
+	anchored, _ := m.selectedLogEntry()
+	if anchored.InsertID != latestEntry.InsertID || m.logCursor != 6 {
+		t.Fatalf("expected cursor anchored on latestEntry at idx 6, got %q at %d", anchored.InsertID, m.logCursor)
+	}
+
+	// Press Space (tea.KeySpace -> "space" in Bubble Tea v2) to resume then pause live streaming.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeySpace})
+	m = next.(Model)
+	if m.logPaused {
+		t.Fatalf("expected Space to resume live tail")
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeySpace})
+	m = next.(Model)
+	if !m.logPaused {
+		t.Fatalf("expected Space to pause live tail")
+	}
+
+	// Press `o` to flip to newest-first -> keeps same entry highlighted (now at idx 0), then `o` back to chronological.
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'o', Text: "o"})
+	m = next.(Model)
+	if !m.logDesc || m.logCursor != 0 {
+		t.Fatalf("expected newest-first with same entry anchored at 0, got desc=%v cursor=%d", m.logDesc, m.logCursor)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'o', Text: "o"})
+	m = next.(Model)
+	if m.logDesc || m.logCursor != 6 {
+		t.Fatalf("expected flip back to chronological with cursor at 6, got desc=%v cursor=%d", m.logDesc, m.logCursor)
+	}
+
+	// Press `Enter` to inspect highlighted log entry in Describe YAML, then `Esc` returns to modeLogs.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.mode != modeDescribe || m.descReturnMode != modeLogs {
+		t.Fatalf("expected modeDescribe returning to modeLogs, got mode=%v ret=%v", m.mode, m.descReturnMode)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	m = next.(Model)
+	if m.mode != modeLogs {
+		t.Fatalf("expected Esc from log entry Describe to return to modeLogs, got %v", m.mode)
+	}
+
+	// Press `s` twice (INFO -> WARNING -> ERROR) and verify server-side severity filter reduces entries.
+	next, _ = m.Update(tea.KeyPressMsg{Code: 's', Text: "s"})
+	m = next.(Model)
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 's', Text: "s"})
+	m = next.(Model)
+	next, _ = m.Update(cmd())
+	m = next.(Model)
+	if logSeverities[m.logSevIdx] != "ERROR" {
+		t.Fatalf("expected severity ERROR, got %s", logSeverities[m.logSevIdx])
+	}
+	if len(m.logEntries) != 1 || m.logEntries[0].Severity != "ERROR" {
+		t.Fatalf("expected only ERROR entry after severity cycle, got %+v", m.logEntries)
+	}
+
+	// Press `T` to enter custom local timestamp range "15:35 .. 15:45".
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'T', Text: "T"})
+	m = next.(Model)
+	if m.logInputMode != logInputRange {
+		t.Fatalf("expected logInputRange mode, got %d", m.logInputMode)
+	}
+	m.logRangeIn.SetValue("15:35 .. 15:45")
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.logRange.IsZero() || !m.logPaused {
+		t.Fatalf("expected non-zero logRange and paused live tail, got range=%+v paused=%v", m.logRange, m.logPaused)
+	}
+	eff := m.effectiveLogFilter()
+	wantFrom := `timestamp>="` + m.logRange.From.UTC().Format(time.RFC3339) + `"`
+	wantTo := `timestamp<="` + m.logRange.To.UTC().Format(time.RFC3339) + `"`
+	if !strings.Contains(eff, wantFrom) || !strings.Contains(eff, wantTo) {
+		t.Fatalf("expected range bounds %q and %q in filter, got %q", wantFrom, wantTo, eff)
 	}
 }

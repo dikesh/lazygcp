@@ -14,7 +14,7 @@ LazyGCP talks directly to GCP REST APIs for instant browsing, filtering, YAML in
   - **Cloud Build (`:build`)** — Recent builds across all regions (`locations/-` with global fallback), open console log URL (`o`), retry (`R`), cancel active build (`x`), scoped build logs (`l`).
   - **Cloud Storage (`:gcs`)** — Bucket list with hierarchical prefix/object drill-down (`Enter` / `Backspace`), inline UTF-8 text preview (≤64 KiB), delete object (`D`).
   - **GKE Clusters (`:gke`)** — Clusters across all regions/zones, `get-credentials` (`k`), optional `k9s` handoff (`K`).
-  - **Cloud Logging (`:logs` & `l`)** — Project-wide recent logs tab plus resource-scoped live polling log viewer (`l` on any selected resource).
+  - **Cloud Logging (`:logs` + `l`)** — Interactive Log Explorer (project-wide or scoped to any VM / Cloud Run / Job / Build) with server-side severity (`s`), time window (`t`), raw Cloud Logging query (`f`), local filter (`/`), pagination (`m`), live polling (`Space`), and full YAML entry inspection (`Enter`).
 - **Safety Guardrails**
   - Automatic `PROD` badge when the active project ID matches production naming (`prod`, `prd`, `production`).
   - `--read-only` flag and runtime `:ro` toggle to block all mutating and destructive actions.
@@ -70,7 +70,7 @@ go build -o lazygcp ./cmd/lazygcp
 | `:` | Command palette (`:gce`, `:run`, `:jobs`, `:build`, `:gcs`, `:gke`, `:logs`, `:proj`, `:ro`, `:q`) |
 | `p` | Switch GCP project or `gcloud` named configuration |
 | `d` | Full-screen syntax-highlighted YAML describe (`/` search, `n`/`N` matches, `y` yank line value, `Y` copy full YAML) |
-| `l` | Live scoped Cloud Logging viewer (`Space` pause/resume, `r` refresh) |
+| `l` | Interactive Cloud Logging Explorer (`s` sev, `t` window, `T` timestamp range, `o` order, `f` query, `/` filter, `Enter` inspect YAML, `m` older, `Space` pause, `y` copy cmd) |
 | `y` | Copy equivalent `gcloud` command to clipboard |
 | `i` | Toggle bottom details drawer |
 | `r` | Force refresh active resource view |

@@ -601,45 +601,92 @@ func (d *demoGKE) Actions(_ auth.Scope, _ resource.Item) []resource.Action {
 
 type demoLogFetcher struct{}
 
-func (d *demoLogFetcher) Fetch(_ context.Context, _ auth.Scope, filter string, _ int64) ([]logs.Entry, error) {
+func (d *demoLogFetcher) FetchPage(_ context.Context, _ auth.Scope, q logs.Query) (logs.Page, error) {
 	now := time.Now().UTC()
-	lines := []struct {
-		offset time.Duration
-		sev    string
-		res    string
-		msg    string
-	}{
-		{-45 * time.Second, "INFO", "cloud_run_revision:checkout-api", "POST /v2/charges -> 200 (41ms)"},
-		{-32 * time.Second, "INFO", "gce_instance:api-gateway-01", "healthz probe succeeded on :8080"},
-		{-18 * time.Second, "WARNING", "cloud_run_revision:webhook-relay", "downstream timeout retry 1/3 for merchant_id=m_8842"},
-		{-9 * time.Second, "ERROR", "k8s_container:core-eu-01", "redis pool exhausted (active=64/64); backing off 250ms"},
-		{-2 * time.Second, "INFO", "gce_instance:api-gateway-01", "upstream pool recovered, latency p99=38ms"},
-	}
-	entries := make([]logs.Entry, 0, len(lines))
-	for i, l := range lines {
-		ts := now.Add(l.offset).Format(time.RFC3339)
-		msg := l.msg
-		if filter != "" && !strings.Contains(filter, "severity>=INFO") {
-			msg = fmt.Sprintf("[%s] %s", filterShort(filter), l.msg)
+	mk := func(offset time.Duration, sev, res, msg string, extra map[string]any) logs.Entry {
+		ts := now.Add(offset).Format(time.RFC3339)
+		raw := map[string]any{
+			"timestamp": ts,
+			"severity":  sev,
+			"resource":  res,
+			"message":   msg,
+			"filter":    q.Filter,
 		}
-		entries = append(entries, logs.Entry{
+		for k, v := range extra {
+			raw[k] = v
+		}
+		return logs.Entry{
 			Timestamp: ts,
-			Severity:  l.sev,
-			Resource:  l.res,
+			Severity:  sev,
+			Resource:  res,
 			Message:   msg,
-			InsertID:  fmt.Sprintf("demo-%d", i),
-			Raw:       map[string]any{"timestamp": ts, "severity": l.sev, "resource": l.res, "message": msg},
-		})
-	}
-	return entries, nil
-}
-
-func filterShort(filter string) string {
-	if idx := strings.LastIndex(filter, `="`); idx >= 0 {
-		rest := filter[idx+2:]
-		if end := strings.Index(rest, `"`); end > 0 {
-			return rest[:end]
+			InsertID:  fmt.Sprintf("demo-%d", -int(offset.Seconds())),
+			Raw:       raw,
 		}
 	}
-	return "scoped"
+
+	page1 := []logs.Entry{
+		mk(-2*time.Second, "INFO", "run:checkout-api", "POST 201 41ms /v2/charges order=ord_7742", map[string]any{
+			"httpRequest": map[string]any{"requestMethod": "POST", "status": 201, "latency": "0.041s", "requestUrl": "/v2/charges"},
+			"jsonPayload": map[string]any{"order_id": "ord_7742", "amount_cents": 4900},
+		}),
+		mk(-9*time.Second, "ERROR", "gke:core-eu-01", "redis pool exhausted (active=64/64); backing off 250ms", map[string]any{
+			"jsonPayload": map[string]any{"error": "pool_exhausted", "active": 64, "max": 64},
+		}),
+		mk(-18*time.Second, "WARNING", "run:webhook-relay", "downstream timeout retry 1/3 for merchant_id=m_8842", map[string]any{
+			"jsonPayload": map[string]any{"merchant_id": "m_8842", "attempt": 1},
+		}),
+		mk(-32*time.Second, "INFO", "gce:api-gateway-01", "healthz probe succeeded on :8080", nil),
+		mk(-45*time.Second, "INFO", "run:checkout-api", "google.cloud.run.v2.Services.UpdateService checkout-api by dikesh@corp.dev", map[string]any{
+			"protoPayload": map[string]any{"methodName": "google.cloud.run.v2.Services.UpdateService", "principalEmail": "dikesh@corp.dev"},
+		}),
+	}
+	page2 := []logs.Entry{
+		mk(-180*time.Second, "ERROR", "job:invoice-backfill", "task 2 failed: connection reset by peer", map[string]any{
+			"jsonPayload": map[string]any{"task_index": 2, "error": "connection reset by peer"},
+		}),
+		mk(-240*time.Second, "INFO", "build:a91f4c02", "Step #3 - push: pushed image checkout-api:sha-99a1", nil),
+	}
+
+	sevRank := func(s string) int {
+		switch strings.ToUpper(s) {
+		case "ERROR", "CRITICAL", "ALERT", "EMERGENCY":
+			return 4
+		case "WARNING", "WARN":
+			return 3
+		case "INFO", "NOTICE":
+			return 2
+		default:
+			return 1
+		}
+	}
+	minRank := 0
+	up := strings.ToUpper(q.Filter)
+	switch {
+	case strings.Contains(up, "SEVERITY>=ERROR"):
+		minRank = 4
+	case strings.Contains(up, "SEVERITY>=WARNING"):
+		minRank = 3
+	case strings.Contains(up, "SEVERITY>=INFO"):
+		minRank = 2
+	}
+
+	apply := func(in []logs.Entry) []logs.Entry {
+		out := make([]logs.Entry, 0, len(in))
+		for _, e := range in {
+			if sevRank(e.Severity) < minRank {
+				continue
+			}
+			out = append(out, e)
+		}
+		return out
+	}
+
+	if q.PageToken == "page-2" {
+		return logs.Page{Entries: apply(page2)}, nil
+	}
+	return logs.Page{
+		Entries:       apply(page1),
+		NextPageToken: "page-2",
+	}, nil
 }
