@@ -102,3 +102,82 @@ func isNumeric(s string) bool {
 	}
 	return s != "-" && s != "+" && s != "."
 }
+
+// ExtractYAMLValue extracts the value from YAML line `idx` for single-value yanking (`y`).
+// For `key: value` lines it returns `(key, unquotedValue)`.
+// For `- scalar` list items it returns `("item", unquotedScalar)`.
+// For mapping headers (`key:`) with nested indented lines below, it returns `(key, nestedBlock)`.
+func ExtractYAMLValue(lines []string, idx int) (label string, value string) {
+	if idx < 0 || idx >= len(lines) {
+		return "", ""
+	}
+	line := lines[idx]
+	trimmed := strings.TrimLeft(line, " ")
+	indent := len(line) - len(trimmed)
+	if trimmed == "" {
+		return "", ""
+	}
+
+	rest := trimmed
+	isList := false
+	if strings.HasPrefix(rest, "- ") {
+		isList = true
+		rest = rest[2:]
+	}
+
+	if k, v, ok := strings.Cut(rest, ":"); ok && !strings.HasPrefix(rest, `"`) && !strings.HasPrefix(rest, "'") {
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		if val != "" && val != "|" && val != "|-" && val != ">" && val != ">-" {
+			return key, unquoteYAML(val)
+		}
+		// Block scalar or nested mapping/list: gather subsequent more-indented lines.
+		var block []string
+		minChildIndent := -1
+		for j := idx + 1; j < len(lines); j++ {
+			next := lines[j]
+			nt := strings.TrimLeft(next, " ")
+			if nt == "" {
+				block = append(block, "")
+				continue
+			}
+			ni := len(next) - len(nt)
+			if ni <= indent {
+				break
+			}
+			if minChildIndent == -1 || ni < minChildIndent {
+				minChildIndent = ni
+			}
+			block = append(block, next)
+		}
+		if len(block) > 0 && minChildIndent > 0 {
+			for i, b := range block {
+				if len(b) >= minChildIndent {
+					block[i] = b[minChildIndent:]
+				}
+			}
+			return key, strings.TrimRight(strings.Join(block, "\n"), "\n")
+		}
+		return key, key
+	}
+
+	if isList {
+		return "item", unquoteYAML(strings.TrimSpace(rest))
+	}
+	return "line", unquoteYAML(strings.TrimSpace(rest))
+}
+
+func unquoteYAML(s string) string {
+	if len(s) >= 2 {
+		if s[0] == '"' && s[len(s)-1] == '"' {
+			inner := s[1 : len(s)-1]
+			inner = strings.ReplaceAll(inner, `\"`, `"`)
+			inner = strings.ReplaceAll(inner, `\\`, `\`)
+			return inner
+		}
+		if s[0] == '\'' && s[len(s)-1] == '\'' {
+			return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
+		}
+	}
+	return s
+}

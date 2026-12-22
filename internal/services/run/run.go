@@ -88,30 +88,20 @@ func (p *Provider) Describe(ctx context.Context, scope auth.Scope, item resource
 func (p *Provider) Actions(_ auth.Scope, item resource.Item) []resource.Action {
 	var actions []resource.Action
 	if uri := item.Meta["uri"]; uri != "" {
-		actions = append(actions,
-			resource.Action{
-				Key:   "o",
-				Label: "Open URL in browser",
-				Kind:  resource.ActionRead,
-				GcloudCmd: func(sc auth.Scope, it resource.Item) []string {
-					return []string{"gcloud", "run", "services", "describe", it.Name, "--region=" + it.Location, "--project=" + sc.Project, "--format=value(status.url)"}
-				},
-				Run: func(_ context.Context, _ auth.Scope, it resource.Item) (resource.ActionResult, error) {
-					if err := openBrowser(it.Meta["uri"]); err != nil {
-						return resource.ActionResult{Clipboard: it.Meta["uri"], Message: "Copied URL (browser open failed)"}, nil
-					}
-					return resource.ActionResult{Message: "Opened " + it.Meta["uri"]}, nil
-				},
+		actions = append(actions, resource.Action{
+			Key:   "o",
+			Label: "Open URL in browser",
+			Kind:  resource.ActionRead,
+			GcloudCmd: func(sc auth.Scope, it resource.Item) []string {
+				return []string{"gcloud", "run", "services", "describe", it.Name, "--region=" + it.Location, "--project=" + sc.Project, "--format=value(status.url)"}
 			},
-			resource.Action{
-				Key:   "c",
-				Label: "Copy service URL",
-				Kind:  resource.ActionRead,
-				Run: func(_ context.Context, _ auth.Scope, it resource.Item) (resource.ActionResult, error) {
-					return resource.ActionResult{Clipboard: it.Meta["uri"], Message: "Copied URL to clipboard"}, nil
-				},
+			Run: func(_ context.Context, _ auth.Scope, it resource.Item) (resource.ActionResult, error) {
+				if err := openBrowser(it.Meta["uri"]); err != nil {
+					return resource.ActionResult{Clipboard: it.Meta["uri"], Message: "Copied URL (browser open failed)"}, nil
+				}
+				return resource.ActionResult{Message: "Opened " + it.Meta["uri"]}, nil
 			},
-		)
+		})
 	}
 
 	actions = append(actions, resource.Action{
@@ -192,11 +182,64 @@ func serviceToItem(scope auth.Scope, s *runapi.GoogleCloudRunV2Service) resource
 			{Key: "Updated", Value: trimTime(s.UpdateTime)},
 			{Key: "Modifier", Value: nonEmpty(s.LastModifier, "-")},
 		},
-		LogFilter: fmt.Sprintf(`resource.type="cloud_run_revision" AND resource.labels.service_name="%s" AND resource.labels.location="%s"`, name, region),
-		GcloudCmd: []string{"gcloud", "run", "services", "describe", name, "--region=" + region, "--project=" + scope.Project},
-		Raw:       s,
-		Meta:      map[string]string{"uri": s.Uri},
+		CopyFields: extractRunCopyFields(s),
+		LogFilter:  fmt.Sprintf(`resource.type="cloud_run_revision" AND resource.labels.service_name="%s" AND resource.labels.location="%s"`, name, region),
+		GcloudCmd:  []string{"gcloud", "run", "services", "describe", name, "--region=" + region, "--project=" + scope.Project},
+		Raw:        s,
+		Meta:       map[string]string{"uri": s.Uri},
 	}
+}
+
+func extractRunCopyFields(s *runapi.GoogleCloudRunV2Service) []resource.Field {
+	var fields []resource.Field
+	if s.Template != nil {
+		multi := len(s.Template.Containers) > 1
+		for _, c := range s.Template.Containers {
+			prefix := ""
+			if multi && c.Name != "" {
+				prefix = c.Name + ":"
+			}
+			if c.Image != "" {
+				fields = append(fields, resource.Field{Key: prefix + "image", Value: c.Image})
+			}
+			for _, e := range c.Env {
+				if e.Name == "" {
+					continue
+				}
+				if e.ValueSource != nil && e.ValueSource.SecretKeyRef != nil {
+					ref := e.ValueSource.SecretKeyRef
+					ver := ref.Version
+					if ver == "" {
+						ver = "latest"
+					}
+					fields = append(fields, resource.Field{
+						Key:   fmt.Sprintf("%senv:%s (secret)", prefix, e.Name),
+						Value: fmt.Sprintf("secret:%s:%s", ref.Secret, ver),
+					})
+					continue
+				}
+				fields = append(fields, resource.Field{
+					Key:       fmt.Sprintf("%senv:%s", prefix, e.Name),
+					Value:     e.Value,
+					Sensitive: resource.IsSensitiveKey(e.Name),
+				})
+			}
+		}
+		if s.Template.ServiceAccount != "" {
+			fields = append(fields, resource.Field{Key: "Service Acct", Value: s.Template.ServiceAccount})
+		}
+	}
+	if len(s.Labels) > 0 {
+		keys := make([]string, 0, len(s.Labels))
+		for k := range s.Labels {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fields = append(fields, resource.Field{Key: "label:" + k, Value: s.Labels[k]})
+		}
+	}
+	return fields
 }
 
 func parseLocation(fullName string) string {

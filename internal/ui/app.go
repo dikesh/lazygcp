@@ -27,6 +27,7 @@ const (
 	modeDescribe
 	modeLogs
 	modeProjects
+	modeCopy
 	modeConfirm
 	modeHelp
 )
@@ -80,12 +81,28 @@ type Model struct {
 	paletteIn   textinput.Model
 	confirmIn   textinput.Model
 	projInput   textinput.Model
+	copyInput   textinput.Model
 
-	// Describe viewport state
-	descVP      viewport.Model
-	descTitle   string
-	descRawYAML string
-	descLoading bool
+	// Describe YAML viewer state (line cursor, search, value yank)
+	descTitle     string
+	descRawYAML   string
+	descRawLines  []string
+	descHiLines   []string
+	descCursor    int
+	descOffset    int
+	descLoading   bool
+	descErr       error
+	descSearching bool
+	descSearchIn  textinput.Model
+	descMatches   []int
+	descMatchIdx  int
+
+	// Copy value picker modal state
+	copyTitle    string
+	copyAll      []resource.Field
+	copyFiltered []resource.Field
+	copyCursor   int
+	copyReveal   bool
 
 	// Live log viewer state
 	logVP       viewport.Model
@@ -184,8 +201,15 @@ func NewModel(cfg Config) Model {
 	pri.Placeholder = "search projects or gcloud configs..."
 	pri.CharLimit = 80
 
-	dvp := viewport.New()
-	dvp.SoftWrap = true
+	cpi := textinput.New()
+	cpi.Prompt = "/ "
+	cpi.Placeholder = "filter fields (name, url, env:, ip...)"
+	cpi.CharLimit = 80
+
+	dsi := textinput.New()
+	dsi.Prompt = "/ "
+	dsi.Placeholder = "search YAML..."
+	dsi.CharLimit = 80
 
 	lvp := viewport.New()
 	lvp.SoftWrap = true
@@ -208,7 +232,8 @@ func NewModel(cfg Config) Model {
 		paletteIn:     pi,
 		confirmIn:     ci,
 		projInput:     pri,
-		descVP:        dvp,
+		copyInput:     cpi,
+		descSearchIn:  dsi,
 		logVP:         lvp,
 	}
 }
@@ -304,10 +329,18 @@ func (m *Model) fetchDescribe(item resource.Item) tea.Cmd {
 	scope := m.scope
 	th := m.th
 	m.descLoading = true
+	m.descErr = nil
 	m.descTitle = fmt.Sprintf("%s / %s", prov.Name(), item.Name)
 	m.descRawYAML = ""
-	m.descVP.SetContent(m.th.metaText.Render("Loading resource details..."))
-	m.descVP.GotoTop()
+	m.descRawLines = nil
+	m.descHiLines = nil
+	m.descCursor = 0
+	m.descOffset = 0
+	m.descSearching = false
+	m.descSearchIn.Blur()
+	m.descSearchIn.Reset()
+	m.descMatches = nil
+	m.descMatchIdx = 0
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -402,12 +435,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case describeLoadedMsg:
 		m.descLoading = false
 		if msg.err != nil {
-			m.descVP.SetContent(m.th.toastErr.Render("Error loading details: " + msg.err.Error()))
+			m.descErr = msg.err
 			return m, nil
 		}
+		m.descErr = nil
 		m.descRawYAML = msg.raw
-		m.descVP.SetContent(msg.body)
-		m.descVP.GotoTop()
+		m.descRawLines = strings.Split(msg.raw, "\n")
+		m.descHiLines = strings.Split(msg.body, "\n")
+		m.descCursor = 0
+		m.descOffset = 0
 		return m, nil
 
 	case logsLoadedMsg:
@@ -473,15 +509,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *Model) resizeComponents() {
 	vpW := max(20, m.width-4)
-	m.descVP.SetWidth(vpW)
-	m.descVP.SetHeight(max(4, m.height-4))
 	m.logVP.SetWidth(vpW)
 	m.logVP.SetHeight(max(4, m.height-5))
 	m.filterInput.SetWidth(22)
 	m.paletteIn.SetWidth(min(50, max(20, m.width-12)))
 	m.confirmIn.SetWidth(min(50, max(20, m.width-16)))
 	m.projInput.SetWidth(min(54, max(24, m.width-16)))
+	m.copyInput.SetWidth(min(60, max(24, m.width-16)))
+	m.descSearchIn.SetWidth(min(44, max(20, m.width-24)))
 	m.ensureCursorVisible()
+	m.ensureDescCursorVisible()
 }
 
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -501,6 +538,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleLogsKey(msg)
 	case modeProjects:
 		return m.handleProjectsKey(msg)
+	case modeCopy:
+		return m.handleCopyKey(msg)
 	case modeConfirm:
 		return m.handleConfirmKey(msg)
 	case modeHelp:
@@ -637,6 +676,19 @@ func (m Model) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.resizeComponents()
 		m.logVP.SetContent(m.th.metaText.Render("Streaming logs..."))
 		return m, m.fetchLogs(m.logPollSeq)
+	case "c":
+		item, ok := m.selectedItem()
+		if !ok {
+			return m, nil
+		}
+		m.copyTitle = item.Name
+		m.copyAll = resource.CollectCopyFields(item)
+		m.copyReveal = false
+		m.copyInput.Reset()
+		m.copyCursor = 0
+		m.filterCopyFields()
+		m.mode = modeCopy
+		return m, m.copyInput.Focus()
 	case "y":
 		item, ok := m.selectedItem()
 		if !ok || len(item.GcloudCmd) == 0 {
@@ -789,25 +841,219 @@ func (m Model) runPaletteCommand(cmdText string) (tea.Model, tea.Cmd) {
 	return m, m.setToast("Unknown command: :"+cmdText, true)
 }
 
+func (m Model) descBodyHeight() int {
+	// top(1) + box borders(2) + bottom(1) = 4
+	return max(4, m.height-4)
+}
+
+func (m *Model) ensureDescCursorVisible() {
+	rows := m.descBodyHeight()
+	if m.descCursor < m.descOffset {
+		m.descOffset = m.descCursor
+	}
+	if m.descCursor >= m.descOffset+rows {
+		m.descOffset = m.descCursor - rows + 1
+	}
+	if m.descOffset < 0 {
+		m.descOffset = 0
+	}
+}
+
+func (m *Model) updateDescMatches() {
+	q := strings.ToLower(strings.TrimSpace(m.descSearchIn.Value()))
+	m.descMatches = nil
+	m.descMatchIdx = 0
+	if q == "" {
+		return
+	}
+	for i, line := range m.descRawLines {
+		if strings.Contains(strings.ToLower(line), q) {
+			m.descMatches = append(m.descMatches, i)
+		}
+	}
+	if len(m.descMatches) > 0 {
+		// Jump to the first match at or after the current cursor.
+		for idx, lineIdx := range m.descMatches {
+			if lineIdx >= m.descCursor {
+				m.descMatchIdx = idx
+				m.descCursor = lineIdx
+				m.ensureDescCursorVisible()
+				return
+			}
+		}
+		m.descMatchIdx = 0
+		m.descCursor = m.descMatches[0]
+		m.ensureDescCursorVisible()
+	}
+}
+
 func (m Model) handleDescribeKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.descSearching {
+		switch msg.String() {
+		case "esc":
+			m.descSearching = false
+			m.descSearchIn.Blur()
+			m.descSearchIn.Reset()
+			m.descMatches = nil
+			return m, nil
+		case "enter":
+			m.descSearching = false
+			m.descSearchIn.Blur()
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.descSearchIn, cmd = m.descSearchIn.Update(msg)
+		m.updateDescMatches()
+		return m, cmd
+	}
+
 	switch msg.String() {
-	case "esc", "q", "d":
+	case "esc":
+		if m.descSearchIn.Value() != "" {
+			m.descSearchIn.Reset()
+			m.descMatches = nil
+			return m, nil
+		}
 		m.mode = modeBrowse
 		return m, nil
-	case "y":
-		if m.descRawYAML != "" {
-			return m, tea.Batch(tea.SetClipboard(m.descRawYAML), m.setToast("Copied YAML to clipboard", false))
+	case "q", "d":
+		m.mode = modeBrowse
+		return m, nil
+	case "/":
+		m.descSearching = true
+		return m, m.descSearchIn.Focus()
+	case "n":
+		if len(m.descMatches) > 0 {
+			m.descMatchIdx = (m.descMatchIdx + 1) % len(m.descMatches)
+			m.descCursor = m.descMatches[m.descMatchIdx]
+			m.ensureDescCursorVisible()
 		}
 		return m, nil
-	case "g":
-		m.descVP.GotoTop()
+	case "N":
+		if len(m.descMatches) > 0 {
+			m.descMatchIdx = (m.descMatchIdx - 1 + len(m.descMatches)) % len(m.descMatches)
+			m.descCursor = m.descMatches[m.descMatchIdx]
+			m.ensureDescCursorVisible()
+		}
 		return m, nil
-	case "G":
-		m.descVP.GotoBottom()
+	case "j", "down":
+		if m.descCursor < len(m.descRawLines)-1 {
+			m.descCursor++
+			m.ensureDescCursorVisible()
+		}
+		return m, nil
+	case "k", "up":
+		if m.descCursor > 0 {
+			m.descCursor--
+			m.ensureDescCursorVisible()
+		}
+		return m, nil
+	case "ctrl+d", "pgdown":
+		step := max(1, m.descBodyHeight()/2)
+		m.descCursor = min(max(0, len(m.descRawLines)-1), m.descCursor+step)
+		m.ensureDescCursorVisible()
+		return m, nil
+	case "ctrl+u", "pgup":
+		step := max(1, m.descBodyHeight()/2)
+		m.descCursor = max(0, m.descCursor-step)
+		m.ensureDescCursorVisible()
+		return m, nil
+	case "g", "home":
+		m.descCursor = 0
+		m.ensureDescCursorVisible()
+		return m, nil
+	case "G", "end":
+		if len(m.descRawLines) > 0 {
+			m.descCursor = len(m.descRawLines) - 1
+			m.ensureDescCursorVisible()
+		}
+		return m, nil
+	case "y":
+		label, val := ExtractYAMLValue(m.descRawLines, m.descCursor)
+		if val == "" {
+			return m, nil
+		}
+		toast := fmt.Sprintf("Copied %s", label)
+		if !resource.IsSensitiveKey(label) && !strings.Contains(val, "\n") {
+			toast = fmt.Sprintf("Copied %s: %s", label, TruncateCell(val, 40))
+		}
+		return m, tea.Batch(tea.SetClipboard(val), m.setToast(toast, false))
+	case "Y":
+		if m.descRawYAML != "" {
+			return m, tea.Batch(tea.SetClipboard(m.descRawYAML), m.setToast("Copied full YAML to clipboard", false))
+		}
 		return m, nil
 	}
+	return m, nil
+}
+
+func (m *Model) filterCopyFields() {
+	q := strings.ToLower(strings.TrimSpace(m.copyInput.Value()))
+	if q == "" {
+		m.copyFiltered = m.copyAll
+	} else {
+		tokens := strings.Fields(q)
+		var out []resource.Field
+		for _, f := range m.copyAll {
+			// For sensitive fields, only match against Key unless revealed.
+			hay := strings.ToLower(f.Key)
+			if !f.Sensitive || m.copyReveal {
+				hay += " " + strings.ToLower(f.Value)
+			}
+			ok := true
+			for _, tok := range tokens {
+				if !strings.Contains(hay, tok) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				out = append(out, f)
+			}
+		}
+		m.copyFiltered = out
+	}
+	if m.copyCursor >= len(m.copyFiltered) {
+		m.copyCursor = max(0, len(m.copyFiltered)-1)
+	}
+}
+
+func (m Model) handleCopyKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.copyInput.Blur()
+		m.mode = modeBrowse
+		return m, nil
+	case "down", "ctrl+n":
+		if m.copyCursor < len(m.copyFiltered)-1 {
+			m.copyCursor++
+		}
+		return m, nil
+	case "up", "ctrl+p":
+		if m.copyCursor > 0 {
+			m.copyCursor--
+		}
+		return m, nil
+	case "ctrl+r":
+		m.copyReveal = !m.copyReveal
+		m.filterCopyFields()
+		return m, nil
+	case "enter":
+		if len(m.copyFiltered) == 0 {
+			return m, nil
+		}
+		chosen := m.copyFiltered[m.copyCursor]
+		m.copyInput.Blur()
+		m.mode = modeBrowse
+		toast := fmt.Sprintf("Copied %s", chosen.Key)
+		if !chosen.Sensitive {
+			toast = fmt.Sprintf("Copied %s: %s", chosen.Key, TruncateCell(chosen.Value, 44))
+		}
+		return m, tea.Batch(tea.SetClipboard(chosen.Value), m.setToast(toast, false))
+	}
 	var cmd tea.Cmd
-	m.descVP, cmd = m.descVP.Update(msg)
+	m.copyInput, cmd = m.copyInput.Update(msg)
+	m.filterCopyFields()
 	return m, cmd
 }
 
@@ -977,6 +1223,8 @@ func (m Model) View() tea.View {
 		body = m.viewLogs()
 	case modeProjects:
 		body = m.viewCenteredModal(m.viewProjectsModal())
+	case modeCopy:
+		body = m.viewCenteredModal(m.viewCopyModal())
 	case modeConfirm:
 		body = m.viewCenteredModal(m.viewConfirmModal())
 	case modeHelp:
@@ -1036,8 +1284,8 @@ func (m Model) renderHeader() string {
 
 	leftBlock := leftTop + "\n" + leftBot
 
-	hint1 := fmt.Sprintf("%s service  %s filter  %s project", m.th.keyHint.Render(":"), m.th.keyHint.Render("/"), m.th.keyHint.Render("p"))
-	hint2 := fmt.Sprintf("%s describe %s logs    %s copy cmd  %s help", m.th.keyHint.Render("d"), m.th.keyHint.Render("l"), m.th.keyHint.Render("y"), m.th.keyHint.Render("?"))
+	hint1 := fmt.Sprintf("%s service  %s filter  %s project  %s copy val", m.th.keyHint.Render(":"), m.th.keyHint.Render("/"), m.th.keyHint.Render("p"), m.th.keyHint.Render("c"))
+	hint2 := fmt.Sprintf("%s describe %s logs    %s copy cmd %s help", m.th.keyHint.Render("d"), m.th.keyHint.Render("l"), m.th.keyHint.Render("y"), m.th.keyHint.Render("?"))
 	rightBlock := lipgloss.NewStyle().Align(lipgloss.Right).Render(hint1 + "\n" + hint2)
 
 	gap := max(2, m.width-lipgloss.Width(leftBlock)-lipgloss.Width(rightBlock)-2)
@@ -1211,6 +1459,7 @@ func (m Model) renderInspector(width, maxLines int) string {
 	if item.IsContainer {
 		lines = append(lines, m.th.actionKey.Render("[Enter]")+" Open "+item.Name)
 	}
+	lines = append(lines, m.th.actionKey.Render("[c]")+" Copy field / value")
 	lines = append(lines, m.th.actionKey.Render("[d]")+" Describe YAML")
 	if item.LogFilter != "" {
 		lines = append(lines, m.th.actionKey.Render("[l]")+" Tail scoped logs")
@@ -1267,12 +1516,134 @@ func (m Model) renderFooter() string {
 
 func (m Model) viewDescribe() string {
 	hdr := m.th.brandBadge.Render("DESCRIBE") + "  " + m.th.projectName.Render(m.descTitle)
-	hints := fmt.Sprintf("%s copy YAML  %s top  %s bottom  %s back", m.th.keyHint.Render("y"), m.th.keyHint.Render("g"), m.th.keyHint.Render("G"), m.th.keyHint.Render("Esc"))
-	top := lipgloss.NewStyle().Padding(0, 1).Render(hdr + "   " + m.th.metaText.Render(hints))
-	box := m.th.paneFocused.Width(max(24, m.width)).Height(max(6, m.height-2)).Padding(0, 1).Render(m.descVP.View())
-	pct := fmt.Sprintf("%3.0f%%", m.descVP.ScrollPercent()*100)
-	bot := lipgloss.NewStyle().Padding(0, 1).Render(m.th.metaText.Render(pct + "  •  " + m.toastText))
+	hints := fmt.Sprintf("%s search  %s/%s match  %s yank value  %s full YAML  %s back",
+		m.th.keyHint.Render("/"), m.th.keyHint.Render("n"), m.th.keyHint.Render("N"),
+		m.th.keyHint.Render("y"), m.th.keyHint.Render("Y"), m.th.keyHint.Render("Esc"))
+	top := lipgloss.NewStyle().Padding(0, 1).Render(TruncateCell(hdr+"   "+m.th.metaText.Render(hints), max(20, m.width-2)))
+
+	innerW := max(20, m.width-4)
+	rows := m.descBodyHeight()
+	var content string
+	switch {
+	case m.descLoading:
+		content = m.spin.View() + " " + m.th.metaText.Render("Loading resource details...")
+	case m.descErr != nil:
+		content = m.th.toastErr.Render("Error loading details: " + m.descErr.Error())
+	case len(m.descRawLines) == 0:
+		content = m.th.metaText.Render("(empty)")
+	default:
+		matchSet := make(map[int]struct{}, len(m.descMatches))
+		for _, idx := range m.descMatches {
+			matchSet[idx] = struct{}{}
+		}
+		numW := max(3, len(fmt.Sprintf("%d", len(m.descRawLines))))
+		end := min(len(m.descRawLines), m.descOffset+rows)
+		rendered := make([]string, 0, end-m.descOffset)
+		textW := max(10, innerW-numW-4)
+		for i := m.descOffset; i < end; i++ {
+			numStr := fmt.Sprintf("%*d", numW, i+1)
+			_, isMatch := matchSet[i]
+			selected := i == m.descCursor
+
+			gutter := "  "
+			if selected {
+				gutter = m.th.actionKey.Render("▌ ")
+			} else if isMatch {
+				gutter = m.th.statusStyle(resource.ToneWarn).Render("● ")
+			}
+
+			numStyled := m.th.metaText.Render(numStr)
+			if isMatch {
+				numStyled = m.th.statusStyle(resource.ToneWarn).Bold(true).Render(numStr)
+			}
+
+			if selected {
+				raw := PadCell(m.descRawLines[i], textW)
+				rendered = append(rendered, gutter+numStyled+" "+m.th.rowSelected.Render(raw))
+			} else {
+				line := m.descRawLines[i]
+				if i < len(m.descHiLines) {
+					line = m.descHiLines[i]
+				}
+				rendered = append(rendered, gutter+numStyled+" "+TruncateCell(line, textW))
+			}
+		}
+		content = strings.Join(rendered, "\n")
+	}
+
+	box := m.th.paneFocused.Width(max(24, m.width)).Height(max(6, m.height-2)).Padding(0, 1).Render(content)
+
+	var botLeft string
+	if m.descSearching {
+		botLeft = m.descSearchIn.View()
+	} else {
+		pos := fmt.Sprintf("line %d/%d", min(len(m.descRawLines), m.descCursor+1), len(m.descRawLines))
+		if q := m.descSearchIn.Value(); q != "" {
+			if len(m.descMatches) > 0 {
+				pos += fmt.Sprintf("  •  /%s [%d/%d]", q, m.descMatchIdx+1, len(m.descMatches))
+			} else {
+				pos += fmt.Sprintf("  •  /%s [0 matches]", q)
+			}
+		}
+		botLeft = m.th.metaText.Render(pos)
+	}
+	if m.toastText != "" {
+		toast := m.th.toastOK.Render("✓ " + m.toastText)
+		if m.toastErr {
+			toast = m.th.toastErr.Render("✖ " + m.toastText)
+		}
+		botLeft += "   " + toast
+	}
+	bot := lipgloss.NewStyle().Padding(0, 1).Render(TruncateCell(botLeft, max(20, m.width-2)))
 	return lipgloss.JoinVertical(lipgloss.Left, top, box, bot)
+}
+
+func (m Model) viewCopyModal() string {
+	modalW := min(78, max(54, m.width-8))
+	innerW := modalW - 6
+	keyW := 26
+	valW := max(14, innerW-keyW-4)
+
+	var lines []string
+	lines = append(lines, m.th.sectionTitle.Render("Copy Value — "+TruncateCell(m.copyTitle, innerW-14)))
+	lines = append(lines, m.copyInput.View())
+	lines = append(lines, lipgloss.NewStyle().Foreground(m.th.border).Render(strings.Repeat("─", innerW)))
+
+	if len(m.copyFiltered) == 0 {
+		lines = append(lines, m.th.metaText.Render("No matching fields."))
+	} else {
+		limit := min(len(m.copyFiltered), 14)
+		start := 0
+		if m.copyCursor >= limit {
+			start = m.copyCursor - limit + 1
+		}
+		end := min(len(m.copyFiltered), start+limit)
+		for i := start; i < end; i++ {
+			f := m.copyFiltered[i]
+			displayVal := strings.ReplaceAll(f.Value, "\n", " ")
+			if f.Sensitive && !m.copyReveal {
+				displayVal = "•••••••• (Ctrl+r reveal)"
+			}
+			kCol := PadCell(f.Key, keyW)
+			vCol := PadCell(displayVal, valW)
+			if i == m.copyCursor {
+				lines = append(lines, m.th.actionKey.Render("▌ ")+m.th.rowSelected.Render(kCol+"  "+vCol))
+			} else {
+				vStyled := m.th.fieldVal.Render(vCol)
+				if f.Sensitive && !m.copyReveal {
+					vStyled = m.th.metaText.Render(vCol)
+				}
+				lines = append(lines, "  "+m.th.fieldKey.Render(kCol)+"  "+vStyled)
+			}
+		}
+	}
+	lines = append(lines, "")
+	revealState := "reveal"
+	if m.copyReveal {
+		revealState = "mask"
+	}
+	lines = append(lines, m.th.metaText.Render("↑/↓ select   Enter copy raw value   Ctrl+r "+revealState+" secrets   Esc cancel"))
+	return m.th.modalBox.Width(modalW).Render(strings.Join(lines, "\n"))
 }
 
 func (m Model) viewLogs() string {
@@ -1394,7 +1765,8 @@ func (m Model) viewHelpModal() string {
 		{"/", "Filter current table"},
 		{":", "Command palette (:gce, :run, :gcs, :gke, :logs, :proj, :ro, :q)"},
 		{"p", "Switch GCP project / gcloud config"},
-		{"d", "Full-screen YAML describe"},
+		{"c", "Copy any field / value (name, URL, IP, Cloud Run env vars...)"},
+		{"d", "Full-screen YAML describe (/ search, n/N next, y value, Y all)"},
 		{"l", "Live scoped Cloud Logging tail"},
 		{"y", "Copy equivalent gcloud command"},
 		{"i", "Toggle right inspector pane"},

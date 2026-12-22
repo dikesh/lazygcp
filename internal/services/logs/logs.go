@@ -135,21 +135,8 @@ func (p *Provider) Describe(_ context.Context, _ auth.Scope, item resource.Item)
 	return item.Raw, nil
 }
 
-func (p *Provider) Actions(_ auth.Scope, item resource.Item) []resource.Action {
-	return []resource.Action{
-		{
-			Key:   "c",
-			Label: "Copy log message",
-			Kind:  resource.ActionRead,
-			Run: func(_ context.Context, _ auth.Scope, it resource.Item) (resource.ActionResult, error) {
-				msg := it.Name
-				if len(it.Columns) >= 4 {
-					msg = it.Columns[3]
-				}
-				return resource.ActionResult{Clipboard: msg, Message: "Copied log line"}, nil
-			},
-		},
-	}
+func (p *Provider) Actions(_ auth.Scope, _ resource.Item) []resource.Action {
+	return nil
 }
 
 func SeverityTone(sev string) resource.StatusTone {

@@ -208,21 +208,7 @@ func (p *Provider) Describe(ctx context.Context, scope auth.Scope, item resource
 }
 
 func (p *Provider) Actions(_ auth.Scope, item resource.Item) []resource.Action {
-	uri := item.Meta["uri"]
-	actions := []resource.Action{
-		{
-			Key:   "c",
-			Label: "Copy gs:// URI",
-			Kind:  resource.ActionRead,
-			GcloudCmd: func(_ auth.Scope, it resource.Item) []string {
-				return []string{"gcloud", "storage", "ls", it.Meta["uri"]}
-			},
-			Run: func(_ context.Context, _ auth.Scope, _ resource.Item) (resource.ActionResult, error) {
-				return resource.ActionResult{Clipboard: uri, Message: "Copied " + uri}, nil
-			},
-		},
-	}
-
+	var actions []resource.Action
 	if item.Meta["kind"] == "object" {
 		actions = append(actions, resource.Action{
 			Key:   "D",

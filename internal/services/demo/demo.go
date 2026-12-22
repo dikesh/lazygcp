@@ -104,6 +104,10 @@ func (d *demoCompute) List(_ context.Context, scope auth.Scope, _ string) ([]res
 				{Key: "Boot Disk", Value: r.disk},
 				{Key: "Tags", Value: r.tags},
 			},
+			CopyFields: []resource.Field{
+				{Key: "label:env", Value: "prod"},
+				{Key: "label:service", Value: r.name},
+			},
 			LogFilter: fmt.Sprintf(`resource.type="gce_instance" AND resource.labels.instance_name="%s"`, r.name),
 			GcloudCmd: []string{"gcloud", "compute", "ssh", r.name, "--zone=" + r.zone, "--project=" + scope.Project, "--tunnel-through-iap"},
 			Raw: map[string]any{
@@ -217,10 +221,35 @@ func (d *demoRun) List(_ context.Context, scope auth.Scope, _ string) ([]resourc
 				{Key: "Traffic", Value: r.traffic},
 				{Key: "Ingress", Value: "ALL"},
 			},
+			CopyFields: []resource.Field{
+				{Key: "image", Value: fmt.Sprintf("europe-west1-docker.pkg.dev/%s/apps/%s:v1.4.2", scope.Project, r.name)},
+				{Key: "env:NODE_ENV", Value: "production"},
+				{Key: "env:API_BASE_URL", Value: r.url + "/v2"},
+				{Key: "env:DB_HOST", Value: "10.128.4.10"},
+				{Key: "env:STRIPE_API_KEY", Value: "sk_live_demo_99887766", Sensitive: true},
+				{Key: "env:WEBHOOK_SECRET (secret)", Value: "secret:webhook-signing-key:latest"},
+			},
 			LogFilter: fmt.Sprintf(`resource.type="cloud_run_revision" AND resource.labels.service_name="%s"`, r.name),
 			GcloudCmd: []string{"gcloud", "run", "services", "describe", r.name, "--region=" + r.region, "--project=" + scope.Project},
 			Raw: map[string]any{
-				"name": r.name, "region": r.region, "latestReadyRevision": r.rev, "uri": r.url, "status": r.status, "traffic": r.traffic,
+				"name":                r.name,
+				"region":              r.region,
+				"latestReadyRevision": r.rev,
+				"uri":                 r.url,
+				"status":              r.status,
+				"traffic":             r.traffic,
+				"template": map[string]any{
+					"containers": []map[string]any{
+						{
+							"image": fmt.Sprintf("europe-west1-docker.pkg.dev/%s/apps/%s:v1.4.2", scope.Project, r.name),
+							"env": []map[string]any{
+								{"name": "NODE_ENV", "value": "production"},
+								{"name": "API_BASE_URL", "value": r.url + "/v2"},
+								{"name": "DB_HOST", "value": "10.128.4.10"},
+							},
+						},
+					},
+				},
 			},
 			Meta: map[string]string{"uri": r.url},
 		})
@@ -232,17 +261,8 @@ func (d *demoRun) Describe(_ context.Context, _ auth.Scope, item resource.Item) 
 	return item.Raw, nil
 }
 
-func (d *demoRun) Actions(_ auth.Scope, item resource.Item) []resource.Action {
-	return []resource.Action{
-		{
-			Key:   "c",
-			Label: "Copy service URL",
-			Kind:  resource.ActionRead,
-			Run: func(_ context.Context, _ auth.Scope, it resource.Item) (resource.ActionResult, error) {
-				return resource.ActionResult{Clipboard: it.Meta["uri"], Message: "Copied " + it.Meta["uri"]}, nil
-			},
-		},
-	}
+func (d *demoRun) Actions(_ auth.Scope, _ resource.Item) []resource.Action {
+	return nil
 }
 
 type demoStorage struct{}
@@ -334,17 +354,8 @@ func (d *demoStorage) Describe(_ context.Context, _ auth.Scope, item resource.It
 	return item.Raw, nil
 }
 
-func (d *demoStorage) Actions(_ auth.Scope, item resource.Item) []resource.Action {
-	return []resource.Action{
-		{
-			Key:   "c",
-			Label: "Copy gs:// URI",
-			Kind:  resource.ActionRead,
-			Run: func(_ context.Context, _ auth.Scope, it resource.Item) (resource.ActionResult, error) {
-				return resource.ActionResult{Clipboard: it.Meta["uri"], Message: "Copied " + it.Meta["uri"]}, nil
-			},
-		},
-	}
+func (d *demoStorage) Actions(_ auth.Scope, _ resource.Item) []resource.Action {
+	return nil
 }
 
 type demoGKE struct{}

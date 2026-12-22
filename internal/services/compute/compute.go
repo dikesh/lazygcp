@@ -242,12 +242,40 @@ func instanceToItem(scope auth.Scope, inst *compute.Instance) resource.Item {
 			{Key: "Tags", Value: tags},
 			{Key: "Created", Value: trimTime(inst.CreationTimestamp)},
 		},
-		LogFilter: fmt.Sprintf(`resource.type="gce_instance" AND resource.labels.instance_id="%s"`, idStr),
+		CopyFields: extractInstanceCopyFields(inst, idStr),
+		LogFilter:  fmt.Sprintf(`resource.type="gce_instance" AND resource.labels.instance_id="%s"`, idStr),
 		Raw:       inst,
 		Meta:      map[string]string{"instance_id": idStr},
 	}
 	it.GcloudCmd = sshArgs(scope, it)
 	return it
+}
+
+func extractInstanceCopyFields(inst *compute.Instance, idStr string) []resource.Field {
+	fields := []resource.Field{{Key: "Instance ID", Value: idStr}}
+	if len(inst.Labels) > 0 {
+		keys := make([]string, 0, len(inst.Labels))
+		for k := range inst.Labels {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fields = append(fields, resource.Field{Key: "label:" + k, Value: inst.Labels[k]})
+		}
+	}
+	if inst.Metadata != nil {
+		for _, item := range inst.Metadata.Items {
+			if item == nil || item.Value == nil || item.Key == "" {
+				continue
+			}
+			fields = append(fields, resource.Field{
+				Key:       "meta:" + item.Key,
+				Value:     *item.Value,
+				Sensitive: resource.IsSensitiveKey(item.Key),
+			})
+		}
+	}
+	return fields
 }
 
 func statusTone(status string) resource.StatusTone {

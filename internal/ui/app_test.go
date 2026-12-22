@@ -129,3 +129,122 @@ func TestModelDemoFlowsAndGuardrails(t *testing.T) {
 		t.Fatalf("expected Backspace to return to bucket root, got %q", m.activePath())
 	}
 }
+
+func TestExtractYAMLValue(t *testing.T) {
+	lines := []string{
+		"name: checkout-api",
+		`uri: "https://checkout-api.run.app"`,
+		"tags:",
+		"  - http",
+		"  - 'iap-ssh'",
+		"template:",
+		"  containers:",
+		"    - name: app",
+		"      env:",
+		"        - name: DB_HOST",
+		"          value: 10.128.4.10",
+	}
+
+	if lbl, val := ExtractYAMLValue(lines, 0); lbl != "name" || val != "checkout-api" {
+		t.Fatalf("line 0: got (%q, %q)", lbl, val)
+	}
+	if lbl, val := ExtractYAMLValue(lines, 1); lbl != "uri" || val != "https://checkout-api.run.app" {
+		t.Fatalf("line 1: got (%q, %q)", lbl, val)
+	}
+	if lbl, val := ExtractYAMLValue(lines, 3); lbl != "item" || val != "http" {
+		t.Fatalf("line 3: got (%q, %q)", lbl, val)
+	}
+	if lbl, val := ExtractYAMLValue(lines, 4); lbl != "item" || val != "iap-ssh" {
+		t.Fatalf("line 4: got (%q, %q)", lbl, val)
+	}
+	if lbl, val := ExtractYAMLValue(lines, 2); lbl != "tags" || val != "- http\n- 'iap-ssh'" {
+		t.Fatalf("line 2 block: got (%q, %q)", lbl, val)
+	}
+	if lbl, val := ExtractYAMLValue(lines, 10); lbl != "value" || val != "10.128.4.10" {
+		t.Fatalf("line 10: got (%q, %q)", lbl, val)
+	}
+}
+
+func TestCopyPickerAndDescribeSearchYank(t *testing.T) {
+	providers, logFetcher := demo.NewProviders()
+	m := NewModel(Config{
+		Scope: auth.Scope{
+			Project: "prod-payments-eu",
+			Demo:    true,
+		},
+		Providers:    providers,
+		LogFetcher:   logFetcher,
+		DemoProjects: demo.Projects(),
+	})
+
+	var next tea.Model = m
+	next, _ = next.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	m = next.(Model)
+
+	// Switch to Cloud Run (tab 2) and load demo services.
+	next, _ = m.runPaletteCommand("run")
+	m = next.(Model)
+	runItems, err := m.activeProvider().List(t.Context(), m.scope, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, _ = m.Update(itemsLoadedMsg{key: m.cacheKey("run", ""), items: runItems})
+	m = next.(Model)
+
+	// Press `c` to open Copy Value Picker.
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
+	m = next.(Model)
+	if m.mode != modeCopy {
+		t.Fatalf("expected modeCopy, got %v", m.mode)
+	}
+	// Secret value must be masked in rendered modal by default.
+	modalOut := m.View().Content
+	if strings.Contains(modalOut, "sk_live_demo_99887766") {
+		t.Fatalf("sensitive env value leaked unmasked in copy modal")
+	}
+
+	// Filter to STRIPE_API_KEY and confirm toast does NOT echo secret value.
+	m.copyInput.SetValue("stripe")
+	m.filterCopyFields()
+	if len(m.copyFiltered) != 1 || m.copyFiltered[0].Key != "env:STRIPE_API_KEY" {
+		t.Fatalf("expected env:STRIPE_API_KEY match, got %+v", m.copyFiltered)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.mode != modeBrowse {
+		t.Fatalf("expected modeBrowse after Enter in copy modal")
+	}
+	if strings.Contains(m.toastText, "sk_live_demo") {
+		t.Fatalf("sensitive value leaked in toast: %q", m.toastText)
+	}
+
+	// Open Describe YAML, load it, search for DB_HOST, move down to its value line, and yank value.
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'd', Text: "d"})
+	m = next.(Model)
+	raw, hi, err := FormatYAML(runItems[0].Raw, m.th)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, _ = m.Update(describeLoadedMsg{title: "Cloud Run / checkout-api", raw: raw, body: hi})
+	m = next.(Model)
+
+	// Search for "10.128.4.10"
+	next, _ = m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	m = next.(Model)
+	m.descSearchIn.SetValue("10.128.4.10")
+	m.updateDescMatches()
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if len(m.descMatches) != 1 {
+		t.Fatalf("expected 1 search match for DB_HOST IP, got %d", len(m.descMatches))
+	}
+	if !strings.Contains(m.descRawLines[m.descCursor], "10.128.4.10") {
+		t.Fatalf("expected cursor on DB_HOST value line, got %q", m.descRawLines[m.descCursor])
+	}
+	// Yank just the value on the current line (`y`).
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	m = next.(Model)
+	if !strings.Contains(m.toastText, "10.128.4.10") {
+		t.Fatalf("expected toast confirming yanked value 10.128.4.10, got %q", m.toastText)
+	}
+}
