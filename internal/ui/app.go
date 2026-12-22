@@ -27,7 +27,6 @@ const (
 	modeDescribe
 	modeLogs
 	modeProjects
-	modeCopy
 	modeConfirm
 	modeHelp
 )
@@ -81,7 +80,6 @@ type Model struct {
 	paletteIn   textinput.Model
 	confirmIn   textinput.Model
 	projInput   textinput.Model
-	copyInput   textinput.Model
 
 	// Describe YAML viewer state (line cursor, search, value yank)
 	descTitle     string
@@ -97,29 +95,22 @@ type Model struct {
 	descMatches   []int
 	descMatchIdx  int
 
-	// Copy value picker modal state
-	copyTitle    string
-	copyAll      []resource.Field
-	copyFiltered []resource.Field
-	copyCursor   int
-	copyReveal   bool
-
 	// Live log viewer state
-	logVP       viewport.Model
-	logTitle    string
-	logFilter   string
-	logEntries  []logs.Entry
-	logLoading  bool
-	logPaused   bool
-	logErr      error
-	logPollSeq  int
+	logVP      viewport.Model
+	logTitle   string
+	logFilter  string
+	logEntries []logs.Entry
+	logLoading bool
+	logPaused  bool
+	logErr     error
+	logPollSeq int
 
 	// Project switcher state
-	projects       []auth.ProjectInfo
-	projFiltered   []auth.ProjectInfo
-	projCursor     int
-	projLoading    bool
-	projErr        error
+	projects     []auth.ProjectInfo
+	projFiltered []auth.ProjectInfo
+	projCursor   int
+	projLoading  bool
+	projErr      error
 
 	// Confirm modal state
 	pendingAction *resource.Action
@@ -201,11 +192,6 @@ func NewModel(cfg Config) Model {
 	pri.Placeholder = "search projects or gcloud configs..."
 	pri.CharLimit = 80
 
-	cpi := textinput.New()
-	cpi.Prompt = "/ "
-	cpi.Placeholder = "filter fields (name, url, env:, ip...)"
-	cpi.CharLimit = 80
-
 	dsi := textinput.New()
 	dsi.Prompt = "/ "
 	dsi.Placeholder = "search YAML..."
@@ -232,7 +218,6 @@ func NewModel(cfg Config) Model {
 		paletteIn:     pi,
 		confirmIn:     ci,
 		projInput:     pri,
-		copyInput:     cpi,
 		descSearchIn:  dsi,
 		logVP:         lvp,
 	}
@@ -515,7 +500,6 @@ func (m *Model) resizeComponents() {
 	m.paletteIn.SetWidth(min(50, max(20, m.width-12)))
 	m.confirmIn.SetWidth(min(50, max(20, m.width-16)))
 	m.projInput.SetWidth(min(54, max(24, m.width-16)))
-	m.copyInput.SetWidth(min(60, max(24, m.width-16)))
 	m.descSearchIn.SetWidth(min(44, max(20, m.width-24)))
 	m.ensureCursorVisible()
 	m.ensureDescCursorVisible()
@@ -538,8 +522,6 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleLogsKey(msg)
 	case modeProjects:
 		return m.handleProjectsKey(msg)
-	case modeCopy:
-		return m.handleCopyKey(msg)
 	case modeConfirm:
 		return m.handleConfirmKey(msg)
 	case modeHelp:
@@ -596,7 +578,7 @@ func (m Model) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "shift+tab":
 		return m.switchProvider((m.activeIdx - 1 + len(m.providers)) % len(m.providers))
 	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
-		idx := int(msg.String()[0]-'1')
+		idx := int(msg.String()[0] - '1')
 		if idx >= 0 && idx < len(m.providers) {
 			return m.switchProvider(idx)
 		}
@@ -676,19 +658,6 @@ func (m Model) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.resizeComponents()
 		m.logVP.SetContent(m.th.metaText.Render("Streaming logs..."))
 		return m, m.fetchLogs(m.logPollSeq)
-	case "c":
-		item, ok := m.selectedItem()
-		if !ok {
-			return m, nil
-		}
-		m.copyTitle = item.Name
-		m.copyAll = resource.CollectCopyFields(item)
-		m.copyReveal = false
-		m.copyInput.Reset()
-		m.copyCursor = 0
-		m.filterCopyFields()
-		m.mode = modeCopy
-		return m, m.copyInput.Focus()
 	case "y":
 		item, ok := m.selectedItem()
 		if !ok || len(item.GcloudCmd) == 0 {
@@ -973,11 +942,7 @@ func (m Model) handleDescribeKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if val == "" {
 			return m, nil
 		}
-		toast := fmt.Sprintf("Copied %s", label)
-		if !resource.IsSensitiveKey(label) && !strings.Contains(val, "\n") {
-			toast = fmt.Sprintf("Copied %s: %s", label, TruncateCell(val, 40))
-		}
-		return m, tea.Batch(tea.SetClipboard(val), m.setToast(toast, false))
+		return m, tea.Batch(tea.SetClipboard(val), m.setToast("Copied "+label, false))
 	case "Y":
 		if m.descRawYAML != "" {
 			return m, tea.Batch(tea.SetClipboard(m.descRawYAML), m.setToast("Copied full YAML to clipboard", false))
@@ -985,76 +950,6 @@ func (m Model) handleDescribeKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	return m, nil
-}
-
-func (m *Model) filterCopyFields() {
-	q := strings.ToLower(strings.TrimSpace(m.copyInput.Value()))
-	if q == "" {
-		m.copyFiltered = m.copyAll
-	} else {
-		tokens := strings.Fields(q)
-		var out []resource.Field
-		for _, f := range m.copyAll {
-			// For sensitive fields, only match against Key unless revealed.
-			hay := strings.ToLower(f.Key)
-			if !f.Sensitive || m.copyReveal {
-				hay += " " + strings.ToLower(f.Value)
-			}
-			ok := true
-			for _, tok := range tokens {
-				if !strings.Contains(hay, tok) {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				out = append(out, f)
-			}
-		}
-		m.copyFiltered = out
-	}
-	if m.copyCursor >= len(m.copyFiltered) {
-		m.copyCursor = max(0, len(m.copyFiltered)-1)
-	}
-}
-
-func (m Model) handleCopyKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "esc":
-		m.copyInput.Blur()
-		m.mode = modeBrowse
-		return m, nil
-	case "down", "ctrl+n":
-		if m.copyCursor < len(m.copyFiltered)-1 {
-			m.copyCursor++
-		}
-		return m, nil
-	case "up", "ctrl+p":
-		if m.copyCursor > 0 {
-			m.copyCursor--
-		}
-		return m, nil
-	case "ctrl+r":
-		m.copyReveal = !m.copyReveal
-		m.filterCopyFields()
-		return m, nil
-	case "enter":
-		if len(m.copyFiltered) == 0 {
-			return m, nil
-		}
-		chosen := m.copyFiltered[m.copyCursor]
-		m.copyInput.Blur()
-		m.mode = modeBrowse
-		toast := fmt.Sprintf("Copied %s", chosen.Key)
-		if !chosen.Sensitive {
-			toast = fmt.Sprintf("Copied %s: %s", chosen.Key, TruncateCell(chosen.Value, 44))
-		}
-		return m, tea.Batch(tea.SetClipboard(chosen.Value), m.setToast(toast, false))
-	}
-	var cmd tea.Cmd
-	m.copyInput, cmd = m.copyInput.Update(msg)
-	m.filterCopyFields()
-	return m, cmd
 }
 
 func (m Model) handleLogsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -1223,8 +1118,6 @@ func (m Model) View() tea.View {
 		body = m.viewLogs()
 	case modeProjects:
 		body = m.viewCenteredModal(m.viewProjectsModal())
-	case modeCopy:
-		body = m.viewCenteredModal(m.viewCopyModal())
 	case modeConfirm:
 		body = m.viewCenteredModal(m.viewConfirmModal())
 	case modeHelp:
@@ -1284,8 +1177,8 @@ func (m Model) renderHeader() string {
 
 	leftBlock := leftTop + "\n" + leftBot
 
-	hint1 := fmt.Sprintf("%s service  %s filter  %s project  %s copy val", m.th.keyHint.Render(":"), m.th.keyHint.Render("/"), m.th.keyHint.Render("p"), m.th.keyHint.Render("c"))
-	hint2 := fmt.Sprintf("%s describe %s logs    %s copy cmd %s help", m.th.keyHint.Render("d"), m.th.keyHint.Render("l"), m.th.keyHint.Render("y"), m.th.keyHint.Render("?"))
+	hint1 := fmt.Sprintf("%s service  %s filter  %s project", m.th.keyHint.Render(":"), m.th.keyHint.Render("/"), m.th.keyHint.Render("p"))
+	hint2 := fmt.Sprintf("%s describe %s logs    %s copy cmd  %s help", m.th.keyHint.Render("d"), m.th.keyHint.Render("l"), m.th.keyHint.Render("y"), m.th.keyHint.Render("?"))
 	rightBlock := lipgloss.NewStyle().Align(lipgloss.Right).Render(hint1 + "\n" + hint2)
 
 	gap := max(2, m.width-lipgloss.Width(leftBlock)-lipgloss.Width(rightBlock)-2)
@@ -1459,7 +1352,6 @@ func (m Model) renderInspector(width, maxLines int) string {
 	if item.IsContainer {
 		lines = append(lines, m.th.actionKey.Render("[Enter]")+" Open "+item.Name)
 	}
-	lines = append(lines, m.th.actionKey.Render("[c]")+" Copy field / value")
 	lines = append(lines, m.th.actionKey.Render("[d]")+" Describe YAML")
 	if item.LogFilter != "" {
 		lines = append(lines, m.th.actionKey.Render("[l]")+" Tail scoped logs")
@@ -1598,54 +1490,6 @@ func (m Model) viewDescribe() string {
 	return lipgloss.JoinVertical(lipgloss.Left, top, box, bot)
 }
 
-func (m Model) viewCopyModal() string {
-	modalW := min(78, max(54, m.width-8))
-	innerW := modalW - 6
-	keyW := 26
-	valW := max(14, innerW-keyW-4)
-
-	var lines []string
-	lines = append(lines, m.th.sectionTitle.Render("Copy Value — "+TruncateCell(m.copyTitle, innerW-14)))
-	lines = append(lines, m.copyInput.View())
-	lines = append(lines, lipgloss.NewStyle().Foreground(m.th.border).Render(strings.Repeat("─", innerW)))
-
-	if len(m.copyFiltered) == 0 {
-		lines = append(lines, m.th.metaText.Render("No matching fields."))
-	} else {
-		limit := min(len(m.copyFiltered), 14)
-		start := 0
-		if m.copyCursor >= limit {
-			start = m.copyCursor - limit + 1
-		}
-		end := min(len(m.copyFiltered), start+limit)
-		for i := start; i < end; i++ {
-			f := m.copyFiltered[i]
-			displayVal := strings.ReplaceAll(f.Value, "\n", " ")
-			if f.Sensitive && !m.copyReveal {
-				displayVal = "•••••••• (Ctrl+r reveal)"
-			}
-			kCol := PadCell(f.Key, keyW)
-			vCol := PadCell(displayVal, valW)
-			if i == m.copyCursor {
-				lines = append(lines, m.th.actionKey.Render("▌ ")+m.th.rowSelected.Render(kCol+"  "+vCol))
-			} else {
-				vStyled := m.th.fieldVal.Render(vCol)
-				if f.Sensitive && !m.copyReveal {
-					vStyled = m.th.metaText.Render(vCol)
-				}
-				lines = append(lines, "  "+m.th.fieldKey.Render(kCol)+"  "+vStyled)
-			}
-		}
-	}
-	lines = append(lines, "")
-	revealState := "reveal"
-	if m.copyReveal {
-		revealState = "mask"
-	}
-	lines = append(lines, m.th.metaText.Render("↑/↓ select   Enter copy raw value   Ctrl+r "+revealState+" secrets   Esc cancel"))
-	return m.th.modalBox.Width(modalW).Render(strings.Join(lines, "\n"))
-}
-
 func (m Model) viewLogs() string {
 	state := m.th.statusStyle(resource.ToneOK).Render("● LIVE")
 	if m.logPaused {
@@ -1654,7 +1498,7 @@ func (m Model) viewLogs() string {
 		state = m.spin.View() + " " + m.th.metaText.Render("polling")
 	}
 	hdr := m.th.brandBadge.Render("LOGS") + "  " + m.th.projectName.Render(m.logTitle) + "  " + state
-	sub := m.th.metaText.Render("filter: "+TruncateCell(m.logFilter, max(20, m.width-14)))
+	sub := m.th.metaText.Render("filter: " + TruncateCell(m.logFilter, max(20, m.width-14)))
 	top := lipgloss.NewStyle().Padding(0, 1).Render(hdr + "\n" + sub)
 
 	content := m.logVP.View()
@@ -1765,7 +1609,6 @@ func (m Model) viewHelpModal() string {
 		{"/", "Filter current table"},
 		{":", "Command palette (:gce, :run, :gcs, :gke, :logs, :proj, :ro, :q)"},
 		{"p", "Switch GCP project / gcloud config"},
-		{"c", "Copy any field / value (name, URL, IP, Cloud Run env vars...)"},
 		{"d", "Full-screen YAML describe (/ search, n/N next, y value, Y all)"},
 		{"l", "Live scoped Cloud Logging tail"},
 		{"y", "Copy equivalent gcloud command"},

@@ -25,11 +25,10 @@ type Column struct {
 	Weight   int // proportional share of remaining table width
 }
 
-// Field is a key-value pair rendered in the right-hand inspector pane or copy picker.
+// Field is a key-value pair rendered in the right-hand inspector pane.
 type Field struct {
-	Key       string
-	Value     string
-	Sensitive bool // masks preview in copy picker while still copying raw Value
+	Key   string
+	Value string
 }
 
 // Item is the normalized row model returned by every GCP service provider.
@@ -41,7 +40,6 @@ type Item struct {
 	StatusTone  StatusTone
 	Columns     []string
 	Summary     []Field
-	CopyFields  []Field  // extra service-specific copyable fields (e.g. Cloud Run env vars, labels)
 	LogFilter   string   // Cloud Logging filter expression for `[l]` live tail
 	GcloudCmd   []string // default equivalent gcloud command shown in footer
 	Raw         any      // optional raw SDK object for instant Describe fallback
@@ -110,57 +108,4 @@ func ShortName(full string) string {
 		return full[idx+1:]
 	}
 	return full
-}
-
-var sensitiveKeyTokens = []string{
-	"SECRET", "TOKEN", "PASSWORD", "PASSWD", "API_KEY", "APIKEY",
-	"PRIVATE_KEY", "CREDENTIAL", "AUTH_KEY", "ACCESS_KEY", "CLIENT_SECRET",
-}
-
-// IsSensitiveKey reports whether a field or env-var key name likely holds a secret.
-func IsSensitiveKey(key string) bool {
-	upper := strings.ToUpper(key)
-	for _, tok := range sensitiveKeyTokens {
-		if strings.Contains(upper, tok) {
-			return true
-		}
-	}
-	return false
-}
-
-// CollectCopyFields builds a deduplicated list of all copyable key/value fields for an Item.
-func CollectCopyFields(item Item) []Field {
-	var out []Field
-	seen := make(map[string]struct{})
-	add := func(k, v string, sensitive bool) {
-		v = strings.TrimSpace(v)
-		if v == "" || v == "-" {
-			return
-		}
-		dedup := k + "\x00" + v
-		if _, exists := seen[dedup]; exists {
-			return
-		}
-		seen[dedup] = struct{}{}
-		if !sensitive && IsSensitiveKey(k) {
-			sensitive = true
-		}
-		out = append(out, Field{Key: k, Value: v, Sensitive: sensitive})
-	}
-
-	add("Name", item.Name, false)
-	add("Location", item.Location, false)
-	if item.ID != "" && item.ID != item.Name {
-		add("ID", item.ID, false)
-	}
-	for _, f := range item.Summary {
-		add(f.Key, f.Value, f.Sensitive)
-	}
-	for _, f := range item.CopyFields {
-		add(f.Key, f.Value, f.Sensitive)
-	}
-	if len(item.GcloudCmd) > 0 {
-		add("gcloud cmd", FormatCommand(item.GcloudCmd), false)
-	}
-	return out
 }

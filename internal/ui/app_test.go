@@ -165,7 +165,7 @@ func TestExtractYAMLValue(t *testing.T) {
 	}
 }
 
-func TestCopyPickerAndDescribeSearchYank(t *testing.T) {
+func TestDescribeSearchAndYank(t *testing.T) {
 	providers, logFetcher := demo.NewProviders()
 	m := NewModel(Config{
 		Scope: auth.Scope{
@@ -191,34 +191,7 @@ func TestCopyPickerAndDescribeSearchYank(t *testing.T) {
 	next, _ = m.Update(itemsLoadedMsg{key: m.cacheKey("run", ""), items: runItems})
 	m = next.(Model)
 
-	// Press `c` to open Copy Value Picker.
-	next, _ = m.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
-	m = next.(Model)
-	if m.mode != modeCopy {
-		t.Fatalf("expected modeCopy, got %v", m.mode)
-	}
-	// Secret value must be masked in rendered modal by default.
-	modalOut := m.View().Content
-	if strings.Contains(modalOut, "sk_live_demo_99887766") {
-		t.Fatalf("sensitive env value leaked unmasked in copy modal")
-	}
-
-	// Filter to STRIPE_API_KEY and confirm toast does NOT echo secret value.
-	m.copyInput.SetValue("stripe")
-	m.filterCopyFields()
-	if len(m.copyFiltered) != 1 || m.copyFiltered[0].Key != "env:STRIPE_API_KEY" {
-		t.Fatalf("expected env:STRIPE_API_KEY match, got %+v", m.copyFiltered)
-	}
-	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	m = next.(Model)
-	if m.mode != modeBrowse {
-		t.Fatalf("expected modeBrowse after Enter in copy modal")
-	}
-	if strings.Contains(m.toastText, "sk_live_demo") {
-		t.Fatalf("sensitive value leaked in toast: %q", m.toastText)
-	}
-
-	// Open Describe YAML, load it, search for DB_HOST, move down to its value line, and yank value.
+	// Open Describe YAML, load it, search for DB_HOST value, and yank just the value.
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'd', Text: "d"})
 	m = next.(Model)
 	raw, hi, err := FormatYAML(runItems[0].Raw, m.th)
@@ -228,7 +201,6 @@ func TestCopyPickerAndDescribeSearchYank(t *testing.T) {
 	next, _ = m.Update(describeLoadedMsg{title: "Cloud Run / checkout-api", raw: raw, body: hi})
 	m = next.(Model)
 
-	// Search for "10.128.4.10"
 	next, _ = m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
 	m = next.(Model)
 	m.descSearchIn.SetValue("10.128.4.10")
@@ -241,10 +213,10 @@ func TestCopyPickerAndDescribeSearchYank(t *testing.T) {
 	if !strings.Contains(m.descRawLines[m.descCursor], "10.128.4.10") {
 		t.Fatalf("expected cursor on DB_HOST value line, got %q", m.descRawLines[m.descCursor])
 	}
-	// Yank just the value on the current line (`y`).
+
 	next, _ = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	m = next.(Model)
-	if !strings.Contains(m.toastText, "10.128.4.10") {
-		t.Fatalf("expected toast confirming yanked value 10.128.4.10, got %q", m.toastText)
+	if m.toastText != "Copied value" {
+		t.Fatalf("expected toast 'Copied value', got %q", m.toastText)
 	}
 }

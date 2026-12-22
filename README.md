@@ -67,7 +67,6 @@ go build -o lazygcp ./cmd/lazygcp
 | `/` | Multi-token substring filter across all table columns |
 | `:` | Command palette (`:gce`, `:run`, `:gcs`, `:gke`, `:logs`, `:proj`, `:ro`, `:q`) |
 | `p` | Switch GCP project or `gcloud` named configuration |
-| `c` | Copy any field or value (`Name`, `URL`, `IP`, Cloud Run `env:*`, labels, `gs://` URI; `Ctrl+r` reveals masked secrets) |
 | `d` | Full-screen syntax-highlighted YAML describe (`/` search, `n`/`N` matches, `y` yank line value, `Y` copy full YAML) |
 | `l` | Live scoped Cloud Logging viewer (`Space` pause/resume, `r` refresh) |
 | `y` | Copy equivalent `gcloud` command to clipboard |

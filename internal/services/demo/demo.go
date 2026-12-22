@@ -104,10 +104,6 @@ func (d *demoCompute) List(_ context.Context, scope auth.Scope, _ string) ([]res
 				{Key: "Boot Disk", Value: r.disk},
 				{Key: "Tags", Value: r.tags},
 			},
-			CopyFields: []resource.Field{
-				{Key: "label:env", Value: "prod"},
-				{Key: "label:service", Value: r.name},
-			},
 			LogFilter: fmt.Sprintf(`resource.type="gce_instance" AND resource.labels.instance_name="%s"`, r.name),
 			GcloudCmd: []string{"gcloud", "compute", "ssh", r.name, "--zone=" + r.zone, "--project=" + scope.Project, "--tunnel-through-iap"},
 			Raw: map[string]any{
@@ -182,10 +178,10 @@ func (d *demoCompute) Actions(_ auth.Scope, item resource.Item) []resource.Actio
 
 type demoRun struct{}
 
-func newDemoRun() *demoRun                 { return &demoRun{} }
-func (d *demoRun) ID() string              { return "run" }
-func (d *demoRun) Name() string            { return "Cloud Run" }
-func (d *demoRun) Aliases() []string       { return []string{"cloudrun", "cr", "services"} }
+func newDemoRun() *demoRun           { return &demoRun{} }
+func (d *demoRun) ID() string        { return "run" }
+func (d *demoRun) Name() string      { return "Cloud Run" }
+func (d *demoRun) Aliases() []string { return []string{"cloudrun", "cr", "services"} }
 func (d *demoRun) Columns(_ string) []resource.Column {
 	return []resource.Column{
 		{Title: "SERVICE", MinWidth: 16, Weight: 3},
@@ -220,14 +216,6 @@ func (d *demoRun) List(_ context.Context, scope auth.Scope, _ string) ([]resourc
 				{Key: "Ready Rev", Value: r.rev},
 				{Key: "Traffic", Value: r.traffic},
 				{Key: "Ingress", Value: "ALL"},
-			},
-			CopyFields: []resource.Field{
-				{Key: "image", Value: fmt.Sprintf("europe-west1-docker.pkg.dev/%s/apps/%s:v1.4.2", scope.Project, r.name)},
-				{Key: "env:NODE_ENV", Value: "production"},
-				{Key: "env:API_BASE_URL", Value: r.url + "/v2"},
-				{Key: "env:DB_HOST", Value: "10.128.4.10"},
-				{Key: "env:STRIPE_API_KEY", Value: "sk_live_demo_99887766", Sensitive: true},
-				{Key: "env:WEBHOOK_SECRET (secret)", Value: "secret:webhook-signing-key:latest"},
 			},
 			LogFilter: fmt.Sprintf(`resource.type="cloud_run_revision" AND resource.labels.service_name="%s"`, r.name),
 			GcloudCmd: []string{"gcloud", "run", "services", "describe", r.name, "--region=" + r.region, "--project=" + scope.Project},
@@ -267,9 +255,9 @@ func (d *demoRun) Actions(_ auth.Scope, _ resource.Item) []resource.Action {
 
 type demoStorage struct{}
 
-func newDemoStorage() *demoStorage     { return &demoStorage{} }
-func (d *demoStorage) ID() string      { return "gcs" }
-func (d *demoStorage) Name() string    { return "Cloud Storage" }
+func newDemoStorage() *demoStorage       { return &demoStorage{} }
+func (d *demoStorage) ID() string        { return "gcs" }
+func (d *demoStorage) Name() string      { return "Cloud Storage" }
 func (d *demoStorage) Aliases() []string { return []string{"storage", "buckets", "gs"} }
 
 func (d *demoStorage) Columns(path string) []resource.Column {

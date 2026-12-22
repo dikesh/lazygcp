@@ -182,64 +182,11 @@ func serviceToItem(scope auth.Scope, s *runapi.GoogleCloudRunV2Service) resource
 			{Key: "Updated", Value: trimTime(s.UpdateTime)},
 			{Key: "Modifier", Value: nonEmpty(s.LastModifier, "-")},
 		},
-		CopyFields: extractRunCopyFields(s),
-		LogFilter:  fmt.Sprintf(`resource.type="cloud_run_revision" AND resource.labels.service_name="%s" AND resource.labels.location="%s"`, name, region),
-		GcloudCmd:  []string{"gcloud", "run", "services", "describe", name, "--region=" + region, "--project=" + scope.Project},
-		Raw:        s,
-		Meta:       map[string]string{"uri": s.Uri},
+		LogFilter: fmt.Sprintf(`resource.type="cloud_run_revision" AND resource.labels.service_name="%s" AND resource.labels.location="%s"`, name, region),
+		GcloudCmd: []string{"gcloud", "run", "services", "describe", name, "--region=" + region, "--project=" + scope.Project},
+		Raw:       s,
+		Meta:      map[string]string{"uri": s.Uri},
 	}
-}
-
-func extractRunCopyFields(s *runapi.GoogleCloudRunV2Service) []resource.Field {
-	var fields []resource.Field
-	if s.Template != nil {
-		multi := len(s.Template.Containers) > 1
-		for _, c := range s.Template.Containers {
-			prefix := ""
-			if multi && c.Name != "" {
-				prefix = c.Name + ":"
-			}
-			if c.Image != "" {
-				fields = append(fields, resource.Field{Key: prefix + "image", Value: c.Image})
-			}
-			for _, e := range c.Env {
-				if e.Name == "" {
-					continue
-				}
-				if e.ValueSource != nil && e.ValueSource.SecretKeyRef != nil {
-					ref := e.ValueSource.SecretKeyRef
-					ver := ref.Version
-					if ver == "" {
-						ver = "latest"
-					}
-					fields = append(fields, resource.Field{
-						Key:   fmt.Sprintf("%senv:%s (secret)", prefix, e.Name),
-						Value: fmt.Sprintf("secret:%s:%s", ref.Secret, ver),
-					})
-					continue
-				}
-				fields = append(fields, resource.Field{
-					Key:       fmt.Sprintf("%senv:%s", prefix, e.Name),
-					Value:     e.Value,
-					Sensitive: resource.IsSensitiveKey(e.Name),
-				})
-			}
-		}
-		if s.Template.ServiceAccount != "" {
-			fields = append(fields, resource.Field{Key: "Service Acct", Value: s.Template.ServiceAccount})
-		}
-	}
-	if len(s.Labels) > 0 {
-		keys := make([]string, 0, len(s.Labels))
-		for k := range s.Labels {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			fields = append(fields, resource.Field{Key: "label:" + k, Value: s.Labels[k]})
-		}
-	}
-	return fields
 }
 
 func parseLocation(fullName string) string {
