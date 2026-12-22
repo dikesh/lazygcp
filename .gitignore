@@ -1,0 +1,15 @@
+# Compiled binary
+/lazygcp
+*.exe
+*.out
+*.test
+
+# Coverage & profiles
+coverage.*
+*.prof
+
+# Local OS / editor artifacts
+.DS_Store
+.idea/
+.vscode/
+*.swp

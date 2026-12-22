@@ -1,0 +1,98 @@
+# LazyGCP
+
+A fast, keyboard-driven terminal UI for Google Cloud Platform built with Go and [Charmbracelet](https://charm.sh/) (`bubbletea/v2`, `bubbles/v2`, `lipgloss/v2`).
+
+LazyGCP talks directly to GCP REST APIs for instant browsing, filtering, YAML inspection, and log tailing—reserving the `gcloud` CLI only for interactive handoffs (IAP SSH, kubeconfig credentials) and copyable command previews.
+
+## Features (v0.1)
+
+- **Zero-config `gcloud` integration** — Reads `~/.config/gcloud` named configurations (`active_config`, project, account, region, zone, service account impersonation) and reuses cached OAuth2 tokens (~45m TTL) so listing never pays `gcloud` Python startup latency.
+- **Built-in GCP Services**
+  - **Compute Engine (`:gce`)** — Aggregated VM list across all zones, IAP SSH handoff (`s`), start (`S`), stop (`x`), reset (`R`), delete (`D`).
+  - **Cloud Run (`:run`)** — Services across all regions (`locations/-`), revision & traffic summary, open URL (`o`), copy URL (`c`), delete (`D`).
+  - **Cloud Storage (`:gcs`)** — Bucket list with hierarchical prefix/object drill-down (`Enter` / `Backspace`), inline UTF-8 text preview (≤64 KiB), copy `gs://` URI (`c`), delete object (`D`).
+  - **GKE Clusters (`:gke`)** — Clusters across all regions/zones, `get-credentials` (`k`), optional `k9s` handoff (`K`).
+  - **Cloud Logging (`:logs` & `l`)** — Project-wide recent logs tab plus resource-scoped live polling log viewer (`l` on any selected resource).
+- **Safety Guardrails**
+  - Automatic `PROD` badge when the active project ID matches production naming (`prod`, `prd`, `production`).
+  - `--read-only` flag and runtime `:ro` toggle to block all mutating and destructive actions.
+  - Confirmation modals showing the equivalent `gcloud` command; destructive actions require typing the exact resource name.
+- **CLI Escape Hatch** — Every view previews its equivalent `$ gcloud ...` command in the footer; press `y` to copy it to the clipboard (OSC 52).
+- **Offline Demo Mode** — Try the full UI without GCP credentials via `--demo`.
+
+## Requirements
+
+- Go 1.24+ (to build from source)
+- Authenticated `gcloud` CLI (`gcloud auth login`) **or** Application Default Credentials (`gcloud auth application-default login`)
+
+## Install & Run
+
+```bash
+go build -o lazygcp ./cmd/lazygcp
+
+# Run against your active gcloud configuration
+./lazygcp
+
+# Safe read-only mode (blocks all mutations and deletes)
+./lazygcp --read-only
+
+# Override project or named gcloud configuration
+./lazygcp --project my-gcp-project
+./lazygcp --config staging
+
+# Explore the UI offline with realistic mock resources
+./lazygcp --demo
+```
+
+## CLI Flags
+
+| Flag | Description |
+|---|---|
+| `--project <id>` | Override active GCP project ID |
+| `--config <name>` | Use a specific named `gcloud` configuration |
+| `--region <region>` | Override default GCP region |
+| `--read-only` | Block all mutating and destructive actions |
+| `--demo` | Run with offline mock GCP resources |
+| `--version` | Print LazyGCP version |
+
+## Keybindings
+
+| Key | Action |
+|---|---|
+| `j` / `k` / `↑` / `↓` | Move cursor |
+| `g` / `G` / `Ctrl+u` / `Ctrl+d` | Top / bottom / half-page scroll |
+| `Tab` / `Shift+Tab` / `1`–`5` | Switch GCP service |
+| `Enter` | Drill into container (GCS bucket/prefix) or open YAML describe |
+| `Backspace` / `Esc` | Step up one GCS prefix level / clear active filter |
+| `/` | Multi-token substring filter across all table columns |
+| `:` | Command palette (`:gce`, `:run`, `:gcs`, `:gke`, `:logs`, `:proj`, `:ro`, `:q`) |
+| `p` | Switch GCP project or `gcloud` named configuration |
+| `d` | Full-screen syntax-highlighted YAML describe (`y` copies YAML) |
+| `l` | Live scoped Cloud Logging viewer (`Space` pause/resume, `r` refresh) |
+| `y` | Copy equivalent `gcloud` command to clipboard |
+| `i` | Toggle right-hand inspector & actions pane |
+| `r` | Force refresh active resource view |
+| `?` | Show keybindings help |
+| `q` / `Ctrl+c` | Quit |
+
+## Boundaries — What LazyGCP Will Not Do
+
+- **No credential exfiltration or storage** — Tokens live strictly in memory and go only to official Google Cloud API endpoints.
+- **No silent mutations** — Every mutating or destructive action previews its equivalent `gcloud` command, requires explicit confirmation (exact resource name for destructive ops), and is blocked under `--read-only`.
+- **No silent edits to `~/.config/gcloud`** — LazyGCP reads your `gcloud` configurations read-only; it never rewrites them behind your back.
+- **No telemetry or analytics** — Zero tracking, zero phone-home requests.
+- **No IaC replacement** — Built for fast day-2 inspection, navigation, logs, and SSH handoffs, not replacing Terraform/Pulumi.
+
+## Architecture & Roadmap
+
+See [`DESIGN.md`](DESIGN.md) for the architecture, `Provider` plugin contract, authentication bridge, hard boundaries, and planned roadmap.
+
+## Note on How This Was Built
+
+Yes, this project is **openly vibe-coded** with AI assistance—built to scratch a real day-to-day GCP itch, with real unit tests, PTY verification, and strict safety guardrails. Read the code, run `--read-only` if you want extra peace of mind, and PRs/issues are welcome.
+
+## Disclaimer & License
+
+Independent open-source project; not affiliated with or endorsed by Google or Google Cloud.
+
+Licensed under the [MIT License](LICENSE).
