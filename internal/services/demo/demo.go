@@ -184,9 +184,9 @@ func (d *demoRun) Name() string      { return "Cloud Run" }
 func (d *demoRun) Aliases() []string { return []string{"cloudrun", "cr", "services"} }
 func (d *demoRun) Columns(_ string) []resource.Column {
 	return []resource.Column{
-		{Title: "SERVICE", MinWidth: 16, Weight: 3},
-		{Title: "REGION", MinWidth: 13, Weight: 2},
-		{Title: "REVISION", MinWidth: 16, Weight: 2},
+		{Title: "SERVICE", MinWidth: 20, Weight: 4},
+		{Title: "REGION", MinWidth: 12, Weight: 2},
+		{Title: "REV", MinWidth: 11, Weight: 1},
 		{Title: "URL", MinWidth: 24, Weight: 4},
 		{Title: "STATUS", MinWidth: 10, Weight: 1},
 	}
@@ -203,13 +203,14 @@ func (d *demoRun) List(_ context.Context, scope auth.Scope, _ string) ([]resourc
 	}
 	items := make([]resource.Item, 0, len(rows))
 	for _, r := range rows {
+		shortRev := strings.TrimPrefix(r.rev, r.name+"-")
 		items = append(items, resource.Item{
 			ID:         fmt.Sprintf("projects/%s/locations/%s/services/%s", scope.Project, r.region, r.name),
 			Name:       r.name,
 			Location:   r.region,
 			Status:     r.status,
 			StatusTone: r.tone,
-			Columns:    []string{r.name, r.region, r.rev, r.url, r.status},
+			Columns:    []string{r.name, r.region, shortRev, r.url, r.status},
 			Summary: []resource.Field{
 				{Key: "Region", Value: r.region},
 				{Key: "URL", Value: r.url},

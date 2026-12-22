@@ -70,7 +70,7 @@ go build -o lazygcp ./cmd/lazygcp
 | `d` | Full-screen syntax-highlighted YAML describe (`/` search, `n`/`N` matches, `y` yank line value, `Y` copy full YAML) |
 | `l` | Live scoped Cloud Logging viewer (`Space` pause/resume, `r` refresh) |
 | `y` | Copy equivalent `gcloud` command to clipboard |
-| `i` | Toggle right-hand inspector & actions pane |
+| `i` | Toggle bottom details drawer |
 | `r` | Force refresh active resource view |
 | `?` | Show keybindings help |
 | `q` / `Ctrl+c` | Quit |

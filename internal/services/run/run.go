@@ -28,9 +28,9 @@ func (p *Provider) Aliases() []string { return []string{"cloudrun", "cr", "servi
 
 func (p *Provider) Columns(_ string) []resource.Column {
 	return []resource.Column{
-		{Title: "SERVICE", MinWidth: 16, Weight: 3},
-		{Title: "REGION", MinWidth: 13, Weight: 2},
-		{Title: "REVISION", MinWidth: 16, Weight: 2},
+		{Title: "SERVICE", MinWidth: 20, Weight: 4},
+		{Title: "REGION", MinWidth: 12, Weight: 2},
+		{Title: "REV", MinWidth: 11, Weight: 1},
 		{Title: "URL", MinWidth: 24, Weight: 4},
 		{Title: "STATUS", MinWidth: 10, Weight: 1},
 	}
@@ -166,13 +166,17 @@ func serviceToItem(scope auth.Scope, s *runapi.GoogleCloudRunV2Service) resource
 		ingress = "-"
 	}
 
+	shortRev := strings.TrimPrefix(rev, name+"-")
+	if shortRev == "" {
+		shortRev = rev
+	}
 	return resource.Item{
 		ID:         s.Name,
 		Name:       name,
 		Location:   region,
 		Status:     status,
 		StatusTone: tone,
-		Columns:    []string{name, region, rev, uri, status},
+		Columns:    []string{name, region, shortRev, uri, status},
 		Summary: []resource.Field{
 			{Key: "Region", Value: region},
 			{Key: "URL", Value: uri},

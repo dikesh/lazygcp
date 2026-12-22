@@ -1136,134 +1136,255 @@ func (m Model) View() tea.View {
 	return v
 }
 
-func (m Model) viewMain() string {
-	header := m.renderHeader()
-	tabs := m.renderTabs()
-	mainPane := m.renderSplitPanes()
-	footer := m.renderFooter()
-	return lipgloss.JoinVertical(lipgloss.Left, header, tabs, mainPane, footer)
-}
-
-func (m Model) renderHeader() string {
-	var badges []string
-	badges = append(badges, m.th.brandBadge.Render("LazyGCP"))
-	if m.scope.Demo {
-		badges = append(badges, m.th.demoBadge.Render("DEMO"))
+func (m Model) layoutMetrics() (bodyH, detailsH, tableH int, showRail bool) {
+	showRail = m.width >= 96
+	if showRail {
+		bodyH = max(12, m.height-1) // 1-line footer
+	} else {
+		bodyH = max(10, m.height-2) // 1-line compact header + 1-line footer
 	}
-	if auth.IsProdProject(m.scope.Project) {
-		badges = append(badges, m.th.prodBadge.Render("PROD"))
+	if m.showInspector && bodyH >= 18 {
+		detailsH = 8
 	}
-	if m.scope.ReadOnly {
-		badges = append(badges, m.th.roBadge.Render("READ-ONLY"))
-	}
-
-	proj := m.scope.Project
-	if proj == "" {
-		proj = "(no project — press p)"
-	}
-	leftTop := strings.Join(badges, " ") + "  " + m.th.projectName.Render(proj)
-
-	metaParts := []string{}
-	if m.scope.ConfigName != "" {
-		metaParts = append(metaParts, "cfg:"+m.scope.ConfigName)
-	}
-	if m.scope.Account != "" {
-		metaParts = append(metaParts, "acct:"+m.scope.Account)
-	}
-	if m.scope.Region != "" {
-		metaParts = append(metaParts, "region:"+m.scope.Region)
-	}
-	leftBot := m.th.metaText.Render(strings.Join(metaParts, "   "))
-
-	leftBlock := leftTop + "\n" + leftBot
-
-	hint1 := fmt.Sprintf("%s service  %s filter  %s project", m.th.keyHint.Render(":"), m.th.keyHint.Render("/"), m.th.keyHint.Render("p"))
-	hint2 := fmt.Sprintf("%s describe %s logs    %s copy cmd  %s help", m.th.keyHint.Render("d"), m.th.keyHint.Render("l"), m.th.keyHint.Render("y"), m.th.keyHint.Render("?"))
-	rightBlock := lipgloss.NewStyle().Align(lipgloss.Right).Render(hint1 + "\n" + hint2)
-
-	gap := max(2, m.width-lipgloss.Width(leftBlock)-lipgloss.Width(rightBlock)-2)
-	if m.width < 95 {
-		return lipgloss.NewStyle().Padding(0, 1).Render(leftBlock)
-	}
-	row := lipgloss.JoinHorizontal(lipgloss.Top, leftBlock, strings.Repeat(" ", gap), rightBlock)
-	return lipgloss.NewStyle().Padding(0, 1).Render(row)
-}
-
-func (m Model) renderTabs() string {
-	var parts []string
-	for i, p := range m.providers {
-		label := fmt.Sprintf("%d:%s", i+1, p.Name())
-		if i == m.activeIdx {
-			label = fmt.Sprintf("%s (%d)", label, len(m.filtered))
-			parts = append(parts, m.th.tabActive.Render(label))
-		} else {
-			parts = append(parts, m.th.tabInactive.Render(label))
-		}
-	}
-	left := strings.Join(parts, " ")
-	if p := m.activePath(); p != "" {
-		left += "  " + m.th.metaText.Render("gs://"+p)
-	}
-
-	var right string
-	switch m.mode {
-	case modeFilter:
-		right = m.th.paneFocused.Padding(0, 1).BorderTop(false).BorderBottom(false).Render(m.filterInput.View())
-	case modePalette:
-		right = m.th.paneFocused.Padding(0, 1).BorderTop(false).BorderBottom(false).Render(m.paletteIn.View())
-	default:
-		if q := m.filterInput.Value(); q != "" {
-			right = m.th.envBadge.Render("/ " + q)
-		}
-	}
-
-	if right == "" {
-		return lipgloss.NewStyle().Padding(0, 1).Render(TruncateCell(left, max(10, m.width-2)))
-	}
-	rw := lipgloss.Width(right)
-	availLeft := max(10, m.width-rw-4)
-	left = TruncateCell(left, availLeft)
-	gap := max(1, m.width-lipgloss.Width(left)-rw-2)
-	return lipgloss.NewStyle().Padding(0, 1).Render(left + strings.Repeat(" ", gap) + right)
+	tableH = max(6, bodyH-detailsH)
+	return bodyH, detailsH, tableH, showRail
 }
 
 func (m Model) tableBodyHeight() int {
-	// header(2) + tabs(1) + pane borders(2) + table header(2) + footer(1) = 8
-	return max(3, m.height-8)
+	_, _, tableH, _ := m.layoutMetrics()
+	// tableH minus borders(2) + title(1) + col header(1) + sep(1) = 5
+	return max(3, tableH-5)
 }
 
-func (m Model) renderSplitPanes() string {
-	// Lipgloss v2 Width/Height include borders and padding.
-	paneH := max(6, m.height-4) // total height minus header(2) + tabs(1) + footer(1)
-	inspectorVisible := m.showInspector && m.width >= 96
+func (m Model) viewMain() string {
+	bodyH, detailsH, tableH, showRail := m.layoutMetrics()
+	footer := m.renderFooter()
 
-	inspOuterW := 0
-	if inspectorVisible {
-		inspOuterW = min(40, max(32, m.width/3))
-	}
-	tableOuterW := m.width - inspOuterW
-	if inspectorVisible {
-		tableOuterW-- // 1 col spacer
+	if !showRail {
+		compactHdr := m.renderCompactHeader()
+		rightCol := m.renderMainColumn(m.width, tableH, detailsH)
+		return lipgloss.JoinVertical(lipgloss.Left, compactHdr, rightCol, footer)
 	}
 
-	tableInnerW := max(20, tableOuterW-4) // 2 border + 2 horizontal padding
-	tableView := m.renderTable(tableInnerW, max(3, paneH-4))
-	tableStyle := m.th.pane
-	if m.mode == modeBrowse {
-		tableStyle = m.th.paneFocused
-	}
-	leftPane := tableStyle.Width(max(24, tableOuterW)).Height(paneH).Padding(0, 1).Render(tableView)
+	railW := min(30, max(26, m.width/5))
+	mainW := max(40, m.width-railW-1)
+	leftRail := m.renderLeftRail(railW, bodyH)
+	rightCol := m.renderMainColumn(mainW, tableH, detailsH)
+	workspace := lipgloss.JoinHorizontal(lipgloss.Top, leftRail, " ", rightCol)
+	return lipgloss.JoinVertical(lipgloss.Left, workspace, footer)
+}
 
-	if !inspectorVisible {
-		return leftPane
+func (m Model) renderCompactHeader() string {
+	var parts []string
+	parts = append(parts, m.th.brandBadge.Render("LazyGCP"))
+	if m.scope.Demo {
+		parts = append(parts, m.th.demoBadge.Render("DEMO"))
 	}
-	inspInnerW := max(20, inspOuterW-4)
-	inspView := m.renderInspector(inspInnerW, max(3, paneH-2))
-	rightPane := m.th.pane.Width(max(24, inspOuterW)).Height(paneH).Padding(0, 1).Render(inspView)
-	return lipgloss.JoinHorizontal(lipgloss.Top, leftPane, " ", rightPane)
+	if auth.IsProdProject(m.scope.Project) {
+		parts = append(parts, m.th.prodBadge.Render("PROD"))
+	}
+	if m.scope.ReadOnly {
+		parts = append(parts, m.th.roBadge.Render("RO"))
+	}
+	proj := m.scope.Project
+	if proj == "" {
+		proj = "(no project)"
+	}
+	parts = append(parts, m.th.projectName.Render(proj))
+	parts = append(parts, m.th.metaText.Render("• "+m.activeProvider().Name()))
+	return lipgloss.NewStyle().Padding(0, 1).Render(TruncateCell(strings.Join(parts, " "), max(10, m.width-2)))
+}
+
+func (m Model) contextPills() []string {
+	var pills []string
+	if auth.IsProdProject(m.scope.Project) {
+		pills = append(pills, m.th.prodBadge.Render("PROD"))
+	}
+	if m.scope.ReadOnly {
+		pills = append(pills, m.th.roBadge.Render("RO"))
+	}
+	if m.scope.Demo {
+		pills = append(pills, m.th.demoBadge.Render("DEMO"))
+	}
+	return pills
+}
+
+func (m Model) renderLeftRail(railW, bodyH int) string {
+	innerW := max(16, railW-4)
+
+	ctxH := 7
+	if len(m.contextPills()) > 0 {
+		ctxH = 8
+	}
+	actH := min(11, max(7, bodyH/3))
+	svcH := max(5, bodyH-ctxH-actH)
+	// Ensure exact vertical sum == bodyH.
+	if rem := bodyH - (ctxH + svcH + actH); rem != 0 {
+		actH = max(5, actH+rem)
+	}
+
+	ctxBox := m.renderContextBox(railW, ctxH, innerW)
+	svcBox := m.renderServicesBox(railW, svcH, innerW)
+	actBox := m.renderActionsBox(railW, actH, innerW)
+	return lipgloss.JoinVertical(lipgloss.Left, ctxBox, svcBox, actBox)
+}
+
+func (m Model) renderContextBox(boxW, boxH, innerW int) string {
+	brand := m.th.brandBadge.Render("LazyGCP")
+	pHint := m.th.keyHint.Render("[p]")
+	gap := max(1, innerW-lipgloss.Width(brand)-lipgloss.Width(pHint))
+	line1 := brand + strings.Repeat(" ", gap) + pHint
+
+	proj := m.scope.Project
+	if proj == "" {
+		proj = "(no project)"
+	}
+	projStyle := m.th.projectName
+	if auth.IsProdProject(m.scope.Project) {
+		projStyle = lipgloss.NewStyle().Bold(true).Foreground(m.th.err)
+	}
+	projLine := projStyle.Render(TruncateCell(proj, innerW))
+
+	kv := func(k, v string) string {
+		if v == "" {
+			v = "-"
+		}
+		return m.th.fieldKey.Render(PadCell(k, 5)) + " " + m.th.metaText.Render(TruncateCell(v, max(6, innerW-6)))
+	}
+	lines := []string{line1}
+	if pills := m.contextPills(); len(pills) > 0 {
+		lines = append(lines, strings.Join(pills, " "))
+	}
+	lines = append(lines,
+		projLine,
+		kv("cfg", m.scope.ConfigName),
+		kv("reg", m.scope.Region),
+		kv("acct", m.scope.Account),
+	)
+
+	style := m.th.pane
+	if auth.IsProdProject(m.scope.Project) {
+		style = style.BorderForeground(m.th.err)
+	}
+	return style.Width(boxW).Height(boxH).Padding(0, 1).Render(strings.Join(lines, "\n"))
+}
+
+func (m Model) renderServicesBox(boxW, boxH, innerW int) string {
+	maxLines := max(2, boxH-2)
+	lines := []string{m.th.tableHeader.Render("SERVICES")}
+	for i, p := range m.providers {
+		if len(lines) >= maxLines {
+			break
+		}
+		countStr := ""
+		if i == m.activeIdx {
+			countStr = fmt.Sprintf("%d", len(m.filtered))
+		} else if ce, ok := m.cache[m.cacheKey(p.ID(), m.paths[p.ID()])]; ok {
+			countStr = fmt.Sprintf("%d", len(ce.items))
+		}
+
+		numPrefix := fmt.Sprintf("%d ", i+1)
+		nameBudget := max(6, innerW-2-len(numPrefix)-len(countStr)-1)
+		label := numPrefix + TruncateCell(p.Name(), nameBudget)
+		pad := max(1, innerW-2-lipgloss.Width(label)-len(countStr))
+		rowText := label + strings.Repeat(" ", pad) + countStr
+
+		if i == m.activeIdx {
+			marker := lipgloss.NewStyle().Foreground(m.th.accent).Bold(true).Render("▌ ")
+			lines = append(lines, marker+m.th.rowSelected.Foreground(m.th.accent).Render(PadCell(rowText, innerW-2)))
+		} else {
+			lines = append(lines, "  "+m.th.metaText.Render(PadCell(rowText, innerW-2)))
+		}
+	}
+	return m.th.pane.Width(boxW).Height(boxH).Padding(0, 1).Render(strings.Join(lines, "\n"))
+}
+
+func (m Model) renderActionsBox(boxW, boxH, innerW int) string {
+	maxLines := max(2, boxH-2)
+	lines := []string{m.th.tableHeader.Render("ACTIONS")}
+
+	item, ok := m.selectedItem()
+	if !ok {
+		lines = append(lines, m.th.metaText.Render("No selection"))
+		return m.th.pane.Width(boxW).Height(boxH).Padding(0, 1).Render(strings.Join(lines, "\n"))
+	}
+
+	addAction := func(key, label string, danger bool) {
+		if len(lines) >= maxLines {
+			return
+		}
+		ks := m.th.actionKey
+		if danger {
+			ks = m.th.actionDanger
+		}
+		badge := "[" + key + "]"
+		lines = append(lines, ks.Render(badge)+" "+m.th.fieldVal.Render(TruncateCell(label, max(6, innerW-len(badge)-1))))
+	}
+
+	if item.IsContainer {
+		addAction("↵", "Open "+item.Name, false)
+	}
+	addAction("d", "Describe YAML", false)
+	if item.LogFilter != "" {
+		addAction("l", "Tail logs", false)
+	}
+	if len(item.GcloudCmd) > 0 {
+		addAction("y", "Copy gcloud cmd", false)
+	}
+	for _, act := range m.activeProvider().Actions(m.scope, item) {
+		addAction(act.Key, act.Label, act.Kind == resource.ActionDestructive)
+	}
+
+	return m.th.pane.Width(boxW).Height(boxH).Padding(0, 1).Render(strings.Join(lines, "\n"))
+}
+
+func (m Model) renderMainColumn(mainW, tableH, detailsH int) string {
+	tableInnerW := max(20, mainW-4)
+	tableView := m.renderTable(tableInnerW, max(3, tableH-5))
+	tableStyle := m.th.paneFocused
+	tableBox := tableStyle.Width(mainW).Height(tableH).Padding(0, 1).Render(tableView)
+
+	if detailsH <= 0 {
+		return tableBox
+	}
+	detailsInnerW := max(20, mainW-4)
+	detailsView := m.renderDetailsDrawer(detailsInnerW, max(3, detailsH-2))
+	detailsBox := m.th.pane.Width(mainW).Height(detailsH).Padding(0, 1).Render(detailsView)
+	return lipgloss.JoinVertical(lipgloss.Left, tableBox, detailsBox)
 }
 
 func (m Model) renderTable(width, bodyRows int) string {
+	// Line 1: Integrated pane title + count/position + inline filter/palette input
+	titleLeft := m.th.sectionTitle.Render(strings.ToUpper(m.activeProvider().Name()))
+	if len(m.filtered) > 0 {
+		titleLeft += " " + m.th.metaText.Render(fmt.Sprintf("(%d/%d)", m.cursor+1, len(m.filtered)))
+	} else {
+		titleLeft += " " + m.th.metaText.Render("(0)")
+	}
+	if p := m.activePath(); p != "" {
+		titleLeft += "  " + m.th.envBadge.Render("gs://"+p)
+	}
+
+	var titleRight string
+	switch m.mode {
+	case modeFilter:
+		titleRight = m.th.actionKey.Render(m.filterInput.View())
+	case modePalette:
+		titleRight = m.th.actionKey.Render(m.paletteIn.View())
+	default:
+		if q := m.filterInput.Value(); q != "" {
+			titleRight = m.th.envBadge.Render("/ " + q)
+		} else {
+			titleRight = m.th.metaText.Render("/ filter")
+		}
+	}
+
+	rw := lipgloss.Width(titleRight)
+	availLeft := max(12, width-rw-2)
+	titleLeft = TruncateCell(titleLeft, availLeft)
+	titleGap := max(1, width-lipgloss.Width(titleLeft)-rw)
+	titleLine := titleLeft + strings.Repeat(" ", titleGap) + titleRight
+
 	cols := m.activeProvider().Columns(m.activePath())
 	widths := ComputeColumnWidths(cols, width-2) // reserve 2 cols for left selection marker
 
@@ -1275,10 +1396,10 @@ func (m Model) renderTable(width, bodyRows int) string {
 	sep := lipgloss.NewStyle().Foreground(m.th.border).Render(strings.Repeat("─", width))
 
 	if m.loading && len(m.items) == 0 {
-		return header + "\n" + sep + "\n\n  " + m.spin.View() + " Loading " + m.activeProvider().Name() + "..."
+		return titleLine + "\n" + header + "\n" + sep + "\n\n  " + m.spin.View() + " Loading " + m.activeProvider().Name() + "..."
 	}
 	if m.loadErr != nil && len(m.items) == 0 {
-		return header + "\n" + sep + "\n\n  " + m.th.toastErr.Render("Error: "+m.loadErr.Error()) +
+		return titleLine + "\n" + header + "\n" + sep + "\n\n  " + m.th.toastErr.Render("Error: "+m.loadErr.Error()) +
 			"\n  " + m.th.metaText.Render("Press `r` to retry or `p` to switch project.")
 	}
 	if len(m.filtered) == 0 {
@@ -1286,11 +1407,11 @@ func (m Model) renderTable(width, bodyRows int) string {
 		if m.filterInput.Value() != "" {
 			msg = fmt.Sprintf("No matches for %q (press Esc to clear filter).", m.filterInput.Value())
 		}
-		return header + "\n" + sep + "\n\n  " + m.th.metaText.Render(msg)
+		return titleLine + "\n" + header + "\n" + sep + "\n\n  " + m.th.metaText.Render(msg)
 	}
 
-	rows := make([]string, 0, bodyRows+2)
-	rows = append(rows, header, sep)
+	rows := make([]string, 0, bodyRows+3)
+	rows = append(rows, titleLine, header, sep)
 
 	end := min(len(m.filtered), m.tableOffset+bodyRows)
 	statusColIdx := len(cols) - 1
@@ -1322,52 +1443,62 @@ func (m Model) renderTable(width, bodyRows int) string {
 	return strings.Join(rows, "\n")
 }
 
-func (m Model) renderInspector(width, maxLines int) string {
+func (m Model) renderDetailsDrawer(width, maxLines int) string {
 	item, ok := m.selectedItem()
 	if !ok {
-		return m.th.metaText.Render("Select a resource to inspect details and actions.")
+		return m.th.metaText.Render("Select a resource to inspect details.")
 	}
 
 	var lines []string
-	title := TruncateCell(item.Name, width)
-	lines = append(lines, m.th.sectionTitle.Render(title))
+	// Line 1: Resource name + status badge
+	statusBadge := ""
 	if item.Status != "" {
-		st := m.th.statusStyle(item.StatusTone).Render(m.th.statusDot(item.StatusTone) + " " + item.Status)
-		lines = append(lines, st)
+		statusBadge = "  " + m.th.statusStyle(item.StatusTone).Render(m.th.statusDot(item.StatusTone)+" "+item.Status)
 	}
-	lines = append(lines, "")
+	title := m.th.sectionTitle.Render(TruncateCell(item.Name, max(12, width-lipgloss.Width(statusBadge)))) + statusBadge
+	lines = append(lines, title)
 
-	keyW := 12
-	valW := max(8, width-keyW-1)
-	for _, f := range item.Summary {
-		k := m.th.fieldKey.Render(PadCell(f.Key, keyW))
-		v := m.th.fieldVal.Render(TruncateCell(f.Value, valW))
-		lines = append(lines, k+" "+v)
+	// Lines 2..(maxLines-1): Wide 2-column metadata grid so long URLs/revisions stay readable
+	gridRows := max(1, maxLines-2)
+	if len(item.GcloudCmd) == 0 {
+		gridRows = max(1, maxLines-1)
 	}
+	twoCol := width >= 68 && len(item.Summary) > gridRows
+	keyW := 11
 
-	lines = append(lines, "")
-	lines = append(lines, lipgloss.NewStyle().Foreground(m.th.border).Render(strings.Repeat("─", width)))
-	lines = append(lines, m.th.tableHeader.Render("ACTIONS"))
-
-	if item.IsContainer {
-		lines = append(lines, m.th.actionKey.Render("[Enter]")+" Open "+item.Name)
-	}
-	lines = append(lines, m.th.actionKey.Render("[d]")+" Describe YAML")
-	if item.LogFilter != "" {
-		lines = append(lines, m.th.actionKey.Render("[l]")+" Tail scoped logs")
-	}
-	if len(item.GcloudCmd) > 0 {
-		lines = append(lines, m.th.actionKey.Render("[y]")+" Copy gcloud cmd")
-	}
-	for _, act := range m.activeProvider().Actions(m.scope, item) {
-		ks := m.th.actionKey
-		if act.Kind == resource.ActionDestructive {
-			ks = m.th.actionDanger
+	if !twoCol {
+		valW := max(10, width-keyW-1)
+		for i := 0; i < len(item.Summary) && i < gridRows; i++ {
+			f := item.Summary[i]
+			lines = append(lines, m.th.fieldKey.Render(PadCell(f.Key, keyW))+" "+m.th.fieldVal.Render(TruncateCell(f.Value, valW)))
 		}
-		lines = append(lines, ks.Render("["+act.Key+"]")+" "+TruncateCell(act.Label, max(8, width-5)))
+	} else {
+		colW := (width - 3) / 2
+		valW := max(8, colW-keyW-1)
+		for r := range gridRows {
+			leftIdx := r * 2
+			rightIdx := r*2 + 1
+			if leftIdx >= len(item.Summary) {
+				break
+			}
+			lf := item.Summary[leftIdx]
+			leftCell := m.th.fieldKey.Render(PadCell(lf.Key, keyW)) + " " + m.th.fieldVal.Render(PadCell(lf.Value, valW))
+			if rightIdx < len(item.Summary) {
+				rf := item.Summary[rightIdx]
+				rightCell := m.th.fieldKey.Render(PadCell(rf.Key, keyW)) + " " + m.th.fieldVal.Render(TruncateCell(rf.Value, valW))
+				lines = append(lines, leftCell+"   "+rightCell)
+			} else {
+				lines = append(lines, leftCell)
+			}
+		}
 	}
 
-	if len(lines) > maxLines && maxLines > 0 {
+	if len(item.GcloudCmd) > 0 && len(lines) < maxLines {
+		cmdStr := "$ " + resource.FormatCommand(item.GcloudCmd)
+		lines = append(lines, m.th.cmdPreview.Render(TruncateCell(cmdStr, width)))
+	}
+
+	if len(lines) > maxLines {
 		lines = lines[:maxLines]
 	}
 	return strings.Join(lines, "\n")
@@ -1391,19 +1522,17 @@ func (m Model) renderFooter() string {
 		left = m.th.metaText.Render("ready")
 	}
 
-	cmdStr := ""
-	if item, ok := m.selectedItem(); ok && len(item.GcloudCmd) > 0 {
-		cmdStr = "$ " + resource.FormatCommand(item.GcloudCmd)
-	}
+	hints := fmt.Sprintf("%s palette  %s filter  %s project  %s details  %s refresh  %s help  %s quit",
+		m.th.keyHint.Render(":"), m.th.keyHint.Render("/"), m.th.keyHint.Render("p"),
+		m.th.keyHint.Render("i"), m.th.keyHint.Render("r"), m.th.keyHint.Render("?"), m.th.keyHint.Render("q"))
 
 	lw := lipgloss.Width(left)
-	availRight := max(0, m.width-lw-5)
-	if cmdStr == "" || availRight < 16 {
-		return lipgloss.NewStyle().Padding(0, 1).Render(left)
+	rw := lipgloss.Width(hints)
+	if lw+rw+4 > m.width {
+		return lipgloss.NewStyle().Padding(0, 1).Render(TruncateCell(left, max(10, m.width-2)))
 	}
-	right := m.th.cmdPreview.Render(TruncateCell(cmdStr, availRight))
-	gap := max(2, m.width-lw-lipgloss.Width(right)-2)
-	return lipgloss.NewStyle().Padding(0, 1).Render(left + strings.Repeat(" ", gap) + right)
+	gap := max(2, m.width-lw-rw-2)
+	return lipgloss.NewStyle().Padding(0, 1).Render(left + strings.Repeat(" ", gap) + hints)
 }
 
 func (m Model) viewDescribe() string {
@@ -1612,7 +1741,7 @@ func (m Model) viewHelpModal() string {
 		{"d", "Full-screen YAML describe (/ search, n/N next, y value, Y all)"},
 		{"l", "Live scoped Cloud Logging tail"},
 		{"y", "Copy equivalent gcloud command"},
-		{"i", "Toggle right inspector pane"},
+		{"i", "Toggle bottom details drawer"},
 		{"r", "Force refresh active view"},
 		{"q / Ctrl+c", "Quit"},
 	}
