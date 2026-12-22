@@ -496,8 +496,8 @@ func (m *Model) resizeComponents() {
 	vpW := max(20, m.width-4)
 	m.logVP.SetWidth(vpW)
 	m.logVP.SetHeight(max(4, m.height-5))
-	m.filterInput.SetWidth(22)
-	m.paletteIn.SetWidth(min(50, max(20, m.width-12)))
+	m.filterInput.SetWidth(min(44, max(20, m.width-34)))
+	m.paletteIn.SetWidth(min(50, max(20, m.width-34)))
 	m.confirmIn.SetWidth(min(50, max(20, m.width-16)))
 	m.projInput.SetWidth(min(54, max(24, m.width-16)))
 	m.descSearchIn.SetWidth(min(44, max(20, m.width-24)))
@@ -1365,25 +1365,7 @@ func (m Model) renderTable(width, bodyRows int) string {
 		titleLeft += "  " + m.th.envBadge.Render("gs://"+p)
 	}
 
-	var titleRight string
-	switch m.mode {
-	case modeFilter:
-		titleRight = m.th.actionKey.Render(m.filterInput.View())
-	case modePalette:
-		titleRight = m.th.actionKey.Render(m.paletteIn.View())
-	default:
-		if q := m.filterInput.Value(); q != "" {
-			titleRight = m.th.envBadge.Render("/ " + q)
-		} else {
-			titleRight = m.th.metaText.Render("/ filter")
-		}
-	}
-
-	rw := lipgloss.Width(titleRight)
-	availLeft := max(12, width-rw-2)
-	titleLeft = TruncateCell(titleLeft, availLeft)
-	titleGap := max(1, width-lipgloss.Width(titleLeft)-rw)
-	titleLine := titleLeft + strings.Repeat(" ", titleGap) + titleRight
+	titleLine := TruncateCell(titleLeft, width)
 
 	cols := m.activeProvider().Columns(m.activePath())
 	widths := ComputeColumnWidths(cols, width-2) // reserve 2 cols for left selection marker
@@ -1505,6 +1487,17 @@ func (m Model) renderDetailsDrawer(width, maxLines int) string {
 }
 
 func (m Model) renderFooter() string {
+	if m.mode == modeFilter {
+		left := m.filterInput.View()
+		hints := fmt.Sprintf("%s apply  %s clear", m.th.keyHint.Render("Enter"), m.th.keyHint.Render("Esc"))
+		return m.renderFooterRow(left, hints)
+	}
+	if m.mode == modePalette {
+		left := m.paletteIn.View()
+		hints := fmt.Sprintf("%s run  %s cancel", m.th.keyHint.Render("Enter"), m.th.keyHint.Render("Esc"))
+		return m.renderFooterRow(left, hints)
+	}
+
 	var left string
 	switch {
 	case m.toastText != "":
@@ -1522,17 +1515,24 @@ func (m Model) renderFooter() string {
 		left = m.th.metaText.Render("ready")
 	}
 
+	if q := m.filterInput.Value(); q != "" {
+		left += "   " + m.th.envBadge.Render("/ "+q) + " " + m.th.metaText.Render("(Esc clear)")
+	}
+
 	hints := fmt.Sprintf("%s palette  %s filter  %s project  %s details  %s refresh  %s help  %s quit",
 		m.th.keyHint.Render(":"), m.th.keyHint.Render("/"), m.th.keyHint.Render("p"),
 		m.th.keyHint.Render("i"), m.th.keyHint.Render("r"), m.th.keyHint.Render("?"), m.th.keyHint.Render("q"))
+	return m.renderFooterRow(left, hints)
+}
 
+func (m Model) renderFooterRow(left, right string) string {
 	lw := lipgloss.Width(left)
-	rw := lipgloss.Width(hints)
+	rw := lipgloss.Width(right)
 	if lw+rw+4 > m.width {
 		return lipgloss.NewStyle().Padding(0, 1).Render(TruncateCell(left, max(10, m.width-2)))
 	}
 	gap := max(2, m.width-lw-rw-2)
-	return lipgloss.NewStyle().Padding(0, 1).Render(left + strings.Repeat(" ", gap) + hints)
+	return lipgloss.NewStyle().Padding(0, 1).Render(left + strings.Repeat(" ", gap) + right)
 }
 
 func (m Model) viewDescribe() string {
