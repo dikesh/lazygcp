@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -29,7 +30,10 @@ const (
 	modeHelp
 )
 
-const cacheTTL = 60 * time.Second
+const (
+	cacheTTL    = 60 * time.Second
+	tabDebounce = 260 * time.Millisecond
+)
 
 var (
 	logSeverities = []string{"ALL", "INFO", "WARNING", "ERROR"}
@@ -63,6 +67,12 @@ type viewState struct {
 	cursor     int
 	offset     int
 	filter     string
+}
+
+type paletteEntry struct {
+	Cmd     string
+	Desc    string
+	Aliases []string
 }
 
 // Config wires dependencies into the root LazyGCP Bubble Tea model.
@@ -99,15 +109,19 @@ type Model struct {
 	loading       bool
 	loadErr       error
 	lastSynced    time.Time
+	fetchSeq      int
+	fetchCancel   context.CancelFunc
 	showInspector bool
 
 	mode viewMode
 
-	spin        spinner.Model
-	filterInput textinput.Model
-	paletteIn   textinput.Model
-	confirmIn   textinput.Model
-	projInput   textinput.Model
+	spin           spinner.Model
+	filterInput    textinput.Model
+	paletteIn      textinput.Model
+	paletteMatches []paletteEntry
+	paletteCursor  int
+	confirmIn      textinput.Model
+	projInput      textinput.Model
 
 	// Describe YAML viewer state (line cursor, search, value yank)
 	descSeq        int
@@ -169,9 +183,14 @@ type Model struct {
 // --- Messages ---
 
 type itemsLoadedMsg struct {
+	seq   int
 	key   string
 	items []resource.Item
 	err   error
+}
+
+type debouncedFetchMsg struct {
+	seq int
 }
 
 type describeLoadedMsg struct {
@@ -225,7 +244,7 @@ func NewModel(cfg Config) Model {
 
 	pi := textinput.New()
 	pi.Prompt = ": "
-	pi.Placeholder = "gce, run, jobs, build, gcs, gke, logs, lb, certs, proj, ro, q"
+	pi.Placeholder = "type service or command..."
 	pi.CharLimit = 48
 
 	ci := textinput.New()
@@ -390,7 +409,16 @@ func (m *Model) setToast(text string, isErr bool) tea.Cmd {
 	})
 }
 
+func (m *Model) cancelActiveFetch() {
+	m.fetchSeq++
+	if m.fetchCancel != nil {
+		m.fetchCancel()
+		m.fetchCancel = nil
+	}
+}
+
 func (m *Model) fetchActive(force bool) tea.Cmd {
+	m.cancelActiveFetch()
 	prov := m.activeProvider()
 	path := m.activePath()
 	key := m.cacheKey(prov.ID(), path)
@@ -410,13 +438,40 @@ func (m *Model) fetchActive(force bool) tea.Cmd {
 
 	m.loading = true
 	m.loadErr = nil
+	seq := m.fetchSeq
 	scope := m.scope
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	m.fetchCancel = cancel
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		items, err := prov.List(ctx, scope, path)
-		return itemsLoadedMsg{key: key, items: items, err: err}
+		return itemsLoadedMsg{seq: seq, key: key, items: items, err: err}
 	}
+}
+
+func (m *Model) fetchActiveDebounced() tea.Cmd {
+	m.cancelActiveFetch()
+	prov := m.activeProvider()
+	path := m.activePath()
+	key := m.cacheKey(prov.ID(), path)
+
+	if ce, ok := m.cache[key]; ok {
+		m.items = ce.items
+		m.lastSynced = ce.fetchedAt
+		m.loadErr = nil
+		m.restoreViewState(key)
+		if time.Since(ce.fetchedAt) < cacheTTL {
+			m.loading = false
+			return nil
+		}
+	}
+
+	m.loading = true
+	m.loadErr = nil
+	seq := m.fetchSeq
+	return tea.Tick(tabDebounce, func(time.Time) tea.Msg {
+		return debouncedFetchMsg{seq: seq}
+	})
 }
 
 func (m *Model) fetchDescribe(item resource.Item) tea.Cmd {
@@ -528,9 +583,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case debouncedFetchMsg:
+		if msg.seq != m.fetchSeq {
+			return m, nil
+		}
+		return m, m.fetchActive(false)
+
 	case itemsLoadedMsg:
+		if msg.seq != 0 && msg.seq != m.fetchSeq {
+			return m, nil
+		}
 		curKey := m.cacheKey(m.activeProvider().ID(), m.activePath())
 		if msg.err != nil {
+			if errors.Is(msg.err, context.Canceled) {
+				return m, nil
+			}
 			if msg.key == curKey {
 				m.loading = false
 				m.loadErr = msg.err
@@ -734,13 +801,13 @@ func (m Model) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.ensureCursorVisible()
 		return m, nil
 	case "tab":
-		return m.switchProvider((m.activeIdx + 1) % len(m.providers))
+		return m.switchProvider((m.activeIdx+1)%len(m.providers), true)
 	case "shift+tab":
-		return m.switchProvider((m.activeIdx - 1 + len(m.providers)) % len(m.providers))
+		return m.switchProvider((m.activeIdx-1+len(m.providers))%len(m.providers), true)
 	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
 		idx := int(msg.String()[0] - '1')
 		if idx >= 0 && idx < len(m.providers) {
-			return m.switchProvider(idx)
+			return m.switchProvider(idx, false)
 		}
 		return m, nil
 	case "i":
@@ -755,6 +822,8 @@ func (m Model) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case ":":
 		m.mode = modePalette
 		m.paletteIn.Reset()
+		m.paletteCursor = 0
+		m.updatePaletteMatches()
 		cmd := m.paletteIn.Focus()
 		return m, cmd
 	case "p":
@@ -906,13 +975,16 @@ func (m *Model) resetBrowseForView() {
 	m.lastSynced = time.Time{}
 }
 
-func (m Model) switchProvider(idx int) (tea.Model, tea.Cmd) {
+func (m Model) switchProvider(idx int, debounce bool) (tea.Model, tea.Cmd) {
 	if idx == m.activeIdx {
 		return m, nil
 	}
 	m.saveViewState()
 	m.activeIdx = idx
 	m.resetBrowseForView()
+	if debounce {
+		return m, m.fetchActiveDebounced()
+	}
 	return m, m.fetchActive(false)
 }
 
@@ -961,20 +1033,141 @@ func (m Model) handleFilterKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+func (m Model) paletteCatalog() []paletteEntry {
+	entries := make([]paletteEntry, 0, len(m.providers)+10)
+	for _, p := range m.providers {
+		entries = append(entries, paletteEntry{
+			Cmd:     p.ID(),
+			Desc:    p.Name(),
+			Aliases: p.Aliases(),
+		})
+	}
+	entries = append(entries,
+		paletteEntry{Cmd: "backends", Desc: "Load Balancing → Backend Services", Aliases: []string{"backend", "bs"}},
+		paletteEntry{Cmd: "urlmaps", Desc: "Load Balancing → URL Maps", Aliases: []string{"urlmap"}},
+		paletteEntry{Cmd: "frontends", Desc: "Load Balancing → Forwarding Rules", Aliases: []string{"frontend", "fr"}},
+		paletteEntry{Cmd: "certmaps", Desc: "Cert Manager → Certificate Maps", Aliases: []string{"certmap", "cm"}},
+		paletteEntry{Cmd: "dnsauth", Desc: "Cert Manager → DNS Authorizations", Aliases: []string{"dns"}},
+		paletteEntry{Cmd: "proj", Desc: "Switch GCP project / gcloud config", Aliases: []string{"p", "project", "projects", "ctx"}},
+		paletteEntry{Cmd: "ro", Desc: "Toggle read-only mode", Aliases: []string{"readonly", "read-only"}},
+		paletteEntry{Cmd: "refresh", Desc: "Force refresh current view", Aliases: []string{"r"}},
+		paletteEntry{Cmd: "quit", Desc: "Quit LazyGCP", Aliases: []string{"q", "exit"}},
+	)
+	return entries
+}
+
+func scorePaletteEntry(e paletteEntry, q string) int {
+	if q == "" {
+		return 1
+	}
+	cmd := strings.ToLower(e.Cmd)
+	if cmd == q {
+		return 0
+	}
+	for _, a := range e.Aliases {
+		if strings.ToLower(a) == q {
+			return 0
+		}
+	}
+	if strings.HasPrefix(cmd, q) {
+		return 1
+	}
+	for _, a := range e.Aliases {
+		if strings.HasPrefix(strings.ToLower(a), q) {
+			return 2
+		}
+	}
+	desc := strings.ToLower(e.Desc)
+	for _, word := range strings.Fields(desc) {
+		if strings.HasPrefix(word, q) {
+			return 2
+		}
+	}
+	if strings.Contains(cmd, q) || strings.Contains(desc, q) {
+		return 3
+	}
+	for _, a := range e.Aliases {
+		if strings.Contains(strings.ToLower(a), q) {
+			return 3
+		}
+	}
+	if isSubsequence(cmd, q) || isSubsequence(desc, q) {
+		return 4
+	}
+	return -1
+}
+
+func isSubsequence(haystack, needle string) bool {
+	if needle == "" {
+		return true
+	}
+	ni := 0
+	for hi := 0; hi < len(haystack) && ni < len(needle); hi++ {
+		if haystack[hi] == needle[ni] {
+			ni++
+		}
+	}
+	return ni == len(needle)
+}
+
+func (m *Model) updatePaletteMatches() {
+	q := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(m.paletteIn.Value())), ":")
+	catalog := m.paletteCatalog()
+	buckets := [5][]paletteEntry{}
+	for _, e := range catalog {
+		if rank := scorePaletteEntry(e, q); rank >= 0 {
+			buckets[rank] = append(buckets[rank], e)
+		}
+	}
+	matches := make([]paletteEntry, 0, len(catalog))
+	for _, b := range buckets {
+		matches = append(matches, b...)
+	}
+	m.paletteMatches = matches
+	if len(matches) == 0 {
+		m.paletteCursor = 0
+	} else if m.paletteCursor >= len(matches) {
+		m.paletteCursor = 0
+	}
+}
+
 func (m Model) handlePaletteKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
 		m.paletteIn.Blur()
 		m.mode = modeBrowse
 		return m, nil
+	case "down", "ctrl+n", "ctrl+j":
+		if len(m.paletteMatches) > 0 {
+			m.paletteCursor = (m.paletteCursor + 1) % len(m.paletteMatches)
+		}
+		return m, nil
+	case "up", "ctrl+p", "ctrl+k":
+		if len(m.paletteMatches) > 0 {
+			m.paletteCursor = (m.paletteCursor - 1 + len(m.paletteMatches)) % len(m.paletteMatches)
+		}
+		return m, nil
+	case "tab":
+		if len(m.paletteMatches) > 0 {
+			chosen := m.paletteMatches[m.paletteCursor].Cmd
+			m.paletteIn.SetValue(chosen)
+			m.paletteIn.CursorEnd()
+			m.updatePaletteMatches()
+		}
+		return m, nil
 	case "enter":
-		cmdText := strings.TrimSpace(strings.ToLower(m.paletteIn.Value()))
+		cmdText := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(m.paletteIn.Value())), ":")
+		if len(m.paletteMatches) > 0 && (cmdText != "" || m.paletteCursor >= 0) {
+			cmdText = m.paletteMatches[m.paletteCursor].Cmd
+		}
 		m.paletteIn.Blur()
 		m.mode = modeBrowse
 		return m.runPaletteCommand(cmdText)
 	}
 	var cmd tea.Cmd
 	m.paletteIn, cmd = m.paletteIn.Update(msg)
+	m.paletteCursor = 0
+	m.updatePaletteMatches()
 	return m, cmd
 }
 
@@ -1011,11 +1204,11 @@ func (m Model) runPaletteCommand(cmdText string) (tea.Model, tea.Cmd) {
 	}
 	for i, p := range m.providers {
 		if strings.EqualFold(p.ID(), cmdText) || strings.EqualFold(p.Name(), cmdText) {
-			return m.switchProvider(i)
+			return m.switchProvider(i, false)
 		}
 		for _, alias := range p.Aliases() {
 			if strings.EqualFold(alias, cmdText) {
-				return m.switchProvider(i)
+				return m.switchProvider(i, false)
 			}
 		}
 	}
@@ -1677,12 +1870,27 @@ func (m Model) View() tea.View {
 	return v
 }
 
+func (m Model) palettePopupHeight() int {
+	if m.mode != modePalette {
+		return 0
+	}
+	rows := len(m.paletteMatches)
+	if rows == 0 {
+		rows = 1
+	}
+	if rows > 6 {
+		rows = 6
+	}
+	return rows + 2 // top & bottom border
+}
+
 func (m Model) layoutMetrics() (bodyH, detailsH, tableH int, showRail bool) {
 	showRail = m.width >= 96
+	palH := m.palettePopupHeight()
 	if showRail {
-		bodyH = max(12, m.height-1) // 1-line footer
+		bodyH = max(12, m.height-1-palH) // 1-line footer + optional palette popup
 	} else {
-		bodyH = max(10, m.height-2) // 1-line compact header + 1-line footer
+		bodyH = max(10, m.height-2-palH) // 1-line compact header + 1-line footer + optional palette popup
 	}
 	if m.showInspector && bodyH >= 18 {
 		detailsH = 8
@@ -1700,10 +1908,17 @@ func (m Model) tableBodyHeight() int {
 func (m Model) viewMain() string {
 	bodyH, detailsH, tableH, showRail := m.layoutMetrics()
 	footer := m.renderFooter()
+	palPopup := ""
+	if m.mode == modePalette {
+		palPopup = m.renderPalettePopup(m.width, m.palettePopupHeight())
+	}
 
 	if !showRail {
 		compactHdr := m.renderCompactHeader()
 		rightCol := m.renderMainColumn(m.width, tableH, detailsH)
+		if palPopup != "" {
+			return lipgloss.JoinVertical(lipgloss.Left, compactHdr, rightCol, palPopup, footer)
+		}
 		return lipgloss.JoinVertical(lipgloss.Left, compactHdr, rightCol, footer)
 	}
 
@@ -1712,7 +1927,64 @@ func (m Model) viewMain() string {
 	leftRail := m.renderLeftRail(railW, bodyH)
 	rightCol := m.renderMainColumn(mainW, tableH, detailsH)
 	workspace := lipgloss.JoinHorizontal(lipgloss.Top, leftRail, " ", rightCol)
+	if palPopup != "" {
+		return lipgloss.JoinVertical(lipgloss.Left, workspace, palPopup, footer)
+	}
 	return lipgloss.JoinVertical(lipgloss.Left, workspace, footer)
+}
+
+func (m Model) renderPalettePopup(width, boxH int) string {
+	innerW := max(20, width-4)
+	maxRows := max(1, boxH-2)
+
+	var lines []string
+	if len(m.paletteMatches) == 0 {
+		lines = append(lines, m.th.metaText.Render("  No matching commands"))
+	} else {
+		start := 0
+		if m.paletteCursor >= maxRows {
+			start = m.paletteCursor - maxRows + 1
+		}
+		end := min(len(m.paletteMatches), start+maxRows)
+		cmdW := 13
+		for i := start; i < end; i++ {
+			e := m.paletteMatches[i]
+			selected := i == m.paletteCursor
+
+			cmdText := PadCell(":"+e.Cmd, cmdW)
+			aliasStr := ""
+			if len(e.Aliases) > 0 && innerW >= 54 {
+				aliasStr = strings.Join(e.Aliases, ", ")
+			}
+
+			descBudget := max(10, innerW-2-cmdW-1)
+			if aliasStr != "" {
+				aliasBudget := min(26, innerW/3)
+				aliasStr = TruncateCell(aliasStr, aliasBudget)
+				descBudget = max(10, innerW-2-cmdW-1-len(aliasStr)-2)
+			}
+			descText := PadCell(e.Desc, descBudget)
+
+			if selected {
+				row := "▌ " + cmdText + " " + descText
+				if aliasStr != "" {
+					gap := max(1, innerW-lipgloss.Width(row)-len(aliasStr))
+					row += strings.Repeat(" ", gap) + aliasStr
+				}
+				row = PadCell(row, innerW)
+				lines = append(lines, m.th.rowSelected.Render(row))
+			} else {
+				prefix := "  " + m.th.keyHint.Render(cmdText) + " " + m.th.fieldVal.Render(descText)
+				if aliasStr != "" {
+					gap := max(1, innerW-2-cmdW-1-descBudget-len(aliasStr))
+					prefix += strings.Repeat(" ", gap) + m.th.metaText.Render(aliasStr)
+				}
+				lines = append(lines, prefix)
+			}
+		}
+	}
+
+	return m.th.paneFocused.Width(width).Height(boxH).Padding(0, 1).Render(strings.Join(lines, "\n"))
 }
 
 func (m Model) renderCompactHeader() string {
@@ -2056,7 +2328,17 @@ func (m Model) renderFooter() string {
 	}
 	if m.mode == modePalette {
 		left := m.paletteIn.View()
-		hints := fmt.Sprintf("%s run  %s cancel", m.th.keyHint.Render("Enter"), m.th.keyHint.Render("Esc"))
+		count := ""
+		if len(m.paletteMatches) > 0 {
+			count = m.th.metaText.Render(fmt.Sprintf("%d/%d  ", m.paletteCursor+1, len(m.paletteMatches)))
+		}
+		hints := fmt.Sprintf("%s%s complete  %s select  %s run  %s cancel",
+			count,
+			m.th.keyHint.Render("Tab"),
+			m.th.keyHint.Render("↑↓"),
+			m.th.keyHint.Render("Enter"),
+			m.th.keyHint.Render("Esc"),
+		)
 		return m.renderFooterRow(left, hints)
 	}
 

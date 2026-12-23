@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -469,5 +471,177 @@ func TestViewStateRestoresCursorOnStepUpAndTabSwitch(t *testing.T) {
 	m = next.(Model)
 	if m.cursor != 1 || m.filtered[m.cursor].Name != secondMap {
 		t.Fatalf("expected tab switch back to restore cursor=1 (%s), got cursor=%d", secondMap, m.cursor)
+	}
+}
+
+type countingProvider struct {
+	id         string
+	calls      atomic.Int32
+	blockUntil chan struct{}
+	canceled   atomic.Bool
+}
+
+func (p *countingProvider) ID() string        { return p.id }
+func (p *countingProvider) Name() string      { return p.id }
+func (p *countingProvider) Aliases() []string { return nil }
+func (p *countingProvider) Columns(string) []resource.Column {
+	return []resource.Column{{Title: "NAME", Weight: 1, MinWidth: 8}}
+}
+func (p *countingProvider) List(ctx context.Context, _ auth.Scope, _ string) ([]resource.Item, error) {
+	p.calls.Add(1)
+	if p.blockUntil != nil {
+		select {
+		case <-ctx.Done():
+			p.canceled.Store(true)
+			return nil, ctx.Err()
+		case <-p.blockUntil:
+		}
+	}
+	return []resource.Item{{ID: p.id + "-1", Name: p.id + "-item", Columns: []string{p.id + "-item"}}}, nil
+}
+func (p *countingProvider) Describe(context.Context, auth.Scope, resource.Item) (any, error) {
+	return nil, nil
+}
+func (p *countingProvider) Actions(auth.Scope, resource.Item) []resource.Action { return nil }
+
+func TestTabDebounceSkipsIntermediateAPICallsAndCancelsInFlight(t *testing.T) {
+	p0 := &countingProvider{id: "gce"}
+	p1 := &countingProvider{id: "run", blockUntil: make(chan struct{})}
+	p2 := &countingProvider{id: "jobs"}
+	p3 := &countingProvider{id: "build"}
+
+	m := NewModel(Config{
+		Scope:     auth.Scope{Project: "demo-proj"},
+		Providers: []resource.Provider{p0, p1, p2, p3},
+	})
+
+	// Rapidly press Tab 3 times: gce -> run -> jobs -> build.
+	var next tea.Model = m
+	next, _ = next.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	m = next.(Model)
+	seqRun := m.fetchSeq
+
+	next, _ = next.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	m = next.(Model)
+	seqJobs := m.fetchSeq
+
+	next, _ = next.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	m = next.(Model)
+	seqBuild := m.fetchSeq
+
+	// Intermediate debounce ticks from run and jobs must be ignored -> zero API calls!
+	next, cmd1 := m.Update(debouncedFetchMsg{seq: seqRun})
+	m = next.(Model)
+	next, cmd2 := m.Update(debouncedFetchMsg{seq: seqJobs})
+	m = next.(Model)
+	if cmd1 != nil || cmd2 != nil {
+		t.Fatalf("expected stale intermediate debounce ticks to return nil cmd")
+	}
+
+	// Only the final tab's debounce tick fires an API call.
+	next, cmd3 := m.Update(debouncedFetchMsg{seq: seqBuild})
+	m = next.(Model)
+	if cmd3 == nil {
+		t.Fatalf("expected final tab debounce tick to trigger fetch")
+	}
+	next, _ = m.Update(cmd3())
+	m = next.(Model)
+	if p1.calls.Load() != 0 || p2.calls.Load() != 0 || p3.calls.Load() != 1 {
+		t.Fatalf("expected calls p1=0 p2=0 p3=1, got p1=%d p2=%d p3=%d", p1.calls.Load(), p2.calls.Load(), p3.calls.Load())
+	}
+
+	// Direct jump to p1 starts an in-flight call; switching to p3 immediately cancels p1's context.
+	next, cmdInFlight := m.Update(tea.KeyPressMsg{Code: '2', Text: "2"})
+	m = next.(Model)
+	done := make(chan tea.Msg, 1)
+	go func() { done <- cmdInFlight() }()
+
+	// Wait briefly until p1.List has started, then switch away to tab 4 (cached p3).
+	deadline := time.Now().Add(time.Second)
+	for p1.calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	next, cmdCached := m.Update(tea.KeyPressMsg{Code: '4', Text: "4"})
+	m = next.(Model)
+	if cmdCached != nil {
+		t.Fatalf("expected cached p3 to load synchronously without firing a new API call")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatalf("expected in-flight p1 fetch to be canceled immediately on tab switch")
+	}
+	if !p1.canceled.Load() {
+		t.Fatalf("expected p1 context to be canceled")
+	}
+}
+
+func TestPaletteAutocompleteAndSelection(t *testing.T) {
+	providers, logFetcher := demo.NewProviders()
+	m := NewModel(Config{
+		Scope:        auth.Scope{Project: "prod-payments-eu", Demo: true},
+		Providers:    providers,
+		LogFetcher:   logFetcher,
+		DemoProjects: demo.Projects(),
+	})
+
+	var next tea.Model = m
+	next, _ = next.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	m = next.(Model)
+
+	// Press `:` -> opens autocomplete catalog with all providers + shortcuts.
+	next, _ = m.Update(tea.KeyPressMsg{Code: ':', Text: ":"})
+	m = next.(Model)
+	if m.mode != modePalette || len(m.paletteMatches) < len(providers)+5 {
+		t.Fatalf("expected palette matches populated, got mode=%v n=%d", m.mode, len(m.paletteMatches))
+	}
+
+	// Type `be` -> top match is `:backends` -> Enter jumps directly to Load Balancing / backends.
+	for _, r := range "be" {
+		next, _ = m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		m = next.(Model)
+	}
+	if len(m.paletteMatches) == 0 || m.paletteMatches[0].Cmd != "backends" {
+		t.Fatalf("expected top match 'backends' for 'be', got %+v", m.paletteMatches)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.mode != modeBrowse || m.activeProvider().ID() != "lb" || m.activePath() != "backends" {
+		t.Fatalf("expected jump to lb/backends, got mode=%v id=%s path=%q", m.mode, m.activeProvider().ID(), m.activePath())
+	}
+
+	// Open `:`, type `ce`, Down to second match (`certmaps`), Tab completes input, Enter jumps to certs/maps.
+	next, _ = m.Update(tea.KeyPressMsg{Code: ':', Text: ":"})
+	m = next.(Model)
+	for _, r := range "ce" {
+		next, _ = m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		m = next.(Model)
+	}
+	if len(m.paletteMatches) < 2 || m.paletteMatches[0].Cmd != "certs" || m.paletteMatches[1].Cmd != "certmaps" {
+		t.Fatalf("expected certs then certmaps for 'ce', got %+v", m.paletteMatches)
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	m = next.(Model)
+	if m.paletteIn.Value() != "certmaps" {
+		t.Fatalf("expected Tab to complete 'certmaps', got %q", m.paletteIn.Value())
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.activeProvider().ID() != "certs" || m.activePath() != "maps" {
+		t.Fatalf("expected jump to certs/maps, got id=%s path=%q", m.activeProvider().ID(), m.activePath())
+	}
+
+	// Alias lookup: `:vm` ranks `:gce` first.
+	next, _ = m.Update(tea.KeyPressMsg{Code: ':', Text: ":"})
+	m = next.(Model)
+	for _, r := range "vm" {
+		next, _ = m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		m = next.(Model)
+	}
+	if len(m.paletteMatches) == 0 || m.paletteMatches[0].Cmd != "gce" {
+		t.Fatalf("expected alias 'vm' to match 'gce' first, got %+v", m.paletteMatches)
 	}
 }
