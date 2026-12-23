@@ -199,7 +199,7 @@ func TestDescribeSearchAndYank(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	next, _ = m.Update(describeLoadedMsg{title: "Cloud Run / checkout-api", raw: raw, body: hi})
+	next, _ = m.Update(describeLoadedMsg{seq: m.descSeq, title: "Cloud Run / checkout-api", raw: raw, body: hi})
 	m = next.(Model)
 
 	next, _ = m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
@@ -338,5 +338,136 @@ func TestLogExplorerControlsAndInspectReturn(t *testing.T) {
 	wantTo := `timestamp<="` + m.logRange.To.UTC().Format(time.RFC3339) + `"`
 	if !strings.Contains(eff, wantFrom) || !strings.Contains(eff, wantTo) {
 		t.Fatalf("expected range bounds %q and %q in filter, got %q", wantFrom, wantTo, eff)
+	}
+}
+
+func TestStaleDescribeAndProjectSwitchClearing(t *testing.T) {
+	providers, logFetcher := demo.NewProviders()
+	m := NewModel(Config{
+		Scope:        auth.Scope{Project: "prod-payments-eu", Demo: true},
+		Providers:    providers,
+		LogFetcher:   logFetcher,
+		DemoProjects: demo.Projects(),
+	})
+
+	var next tea.Model = m
+	next, _ = next.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	m = next.(Model)
+	items, _ := providers[0].List(t.Context(), m.scope, "")
+	next, _ = m.Update(itemsLoadedMsg{key: m.cacheKey("gce", ""), items: items})
+	m = next.(Model)
+
+	// Open Describe on item 0 -> capture stale response -> Esc -> open Describe on item 1 -> stale msg must be ignored.
+	next, cmdA := m.Update(tea.KeyPressMsg{Code: 'd', Text: "d"})
+	m = next.(Model)
+	staleMsg := cmdA()
+
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	m = next.(Model)
+	next, cmdB := m.Update(tea.KeyPressMsg{Code: 'd', Text: "d"})
+	m = next.(Model)
+	next, _ = m.Update(cmdB())
+	m = next.(Model)
+	wantYAML := m.descRawYAML
+
+	next, _ = m.Update(staleMsg)
+	m = next.(Model)
+	if m.descRawYAML != wantYAML {
+		t.Fatalf("stale describeLoadedMsg overwrote current Describe YAML")
+	}
+
+	// Switching project clears stale rows and lastSynced immediately while new project fetches.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	m = next.(Model)
+	next, _ = m.Update(projectsLoadedMsg{projects: demo.Projects()})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if len(m.items) != 0 || len(m.filtered) != 0 || !m.lastSynced.IsZero() {
+		t.Fatalf("expected project switch to clear stale items/lastSynced immediately, got items=%d synced=%v", len(m.items), m.lastSynced)
+	}
+}
+
+func TestViewStateRestoresCursorOnStepUpAndTabSwitch(t *testing.T) {
+	providers, logFetcher := demo.NewProviders()
+	m := NewModel(Config{
+		Scope:        auth.Scope{Project: "prod-payments-eu", Demo: true},
+		Providers:    providers,
+		LogFetcher:   logFetcher,
+		DemoProjects: demo.Projects(),
+	})
+
+	var next tea.Model = m
+	next, _ = next.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	m = next.(Model)
+
+	// Jump to Cert Manager -> Certificate Maps (2 maps in demo).
+	next, cmd := m.runPaletteCommand("certmaps")
+	m = next.(Model)
+	if cmd != nil {
+		next, _ = m.Update(cmd())
+		m = next.(Model)
+	}
+	if len(m.filtered) < 2 {
+		t.Fatalf("expected >=2 demo certificate maps, got %d", len(m.filtered))
+	}
+
+	// Move highlight to 2nd certificate map, press Enter to view its entries.
+	next, _ = m.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	m = next.(Model)
+	secondMap := m.filtered[m.cursor].Name
+	if m.cursor != 1 {
+		t.Fatalf("expected cursor=1 on second map, got %d", m.cursor)
+	}
+	next, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if cmd != nil {
+		next, _ = m.Update(cmd())
+		m = next.(Model)
+	}
+
+	// Press Esc to go back to Certificate Maps -> 2nd map must remain highlighted!
+	next, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	m = next.(Model)
+	if cmd != nil {
+		next, _ = m.Update(cmd())
+		m = next.(Model)
+	}
+	if m.cursor != 1 || m.filtered[m.cursor].Name != secondMap {
+		t.Fatalf("expected Esc to restore cursor=1 (%s), got cursor=%d (%s)", secondMap, m.cursor, m.filtered[m.cursor].Name)
+	}
+
+	// Even if cache is cold/expired, stepping up still restores exact selectedID when items reload.
+	delete(m.cache, m.cacheKey("certs", "maps"))
+	next, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if cmd != nil {
+		next, _ = m.Update(cmd())
+		m = next.(Model)
+	}
+	next, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatalf("expected async fetch on cold cache")
+	}
+	next, _ = m.Update(cmd())
+	m = next.(Model)
+	if m.cursor != 1 || m.filtered[m.cursor].Name != secondMap {
+		t.Fatalf("expected cold-cache Esc to restore cursor=1 (%s), got cursor=%d", secondMap, m.cursor)
+	}
+
+	// Switch to tab 1 and back to tab 9 -> still on 2nd map.
+	next, _ = m.Update(tea.KeyPressMsg{Code: '1', Text: "1"})
+	m = next.(Model)
+	next, _ = m.Update(tea.KeyPressMsg{Code: '9', Text: "9"})
+	m = next.(Model)
+	if m.cursor != 1 || m.filtered[m.cursor].Name != secondMap {
+		t.Fatalf("expected tab switch back to restore cursor=1 (%s), got cursor=%d", secondMap, m.cursor)
 	}
 }

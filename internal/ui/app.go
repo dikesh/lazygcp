@@ -58,6 +58,13 @@ type cacheEntry struct {
 	fetchedAt time.Time
 }
 
+type viewState struct {
+	selectedID string
+	cursor     int
+	offset     int
+	filter     string
+}
+
 // Config wires dependencies into the root LazyGCP Bubble Tea model.
 type Config struct {
 	Scope        auth.Scope
@@ -84,6 +91,7 @@ type Model struct {
 	activeIdx     int
 	paths         map[string]string // per-provider drill-down path (e.g. GCS bucket/prefix)
 	cache         map[string]cacheEntry
+	viewStates    map[string]viewState
 	items         []resource.Item
 	filtered      []resource.Item
 	cursor        int
@@ -102,6 +110,7 @@ type Model struct {
 	projInput   textinput.Model
 
 	// Describe YAML viewer state (line cursor, search, value yank)
+	descSeq        int
 	descTitle      string
 	descReturnMode viewMode
 	descRawYAML    string
@@ -166,6 +175,7 @@ type itemsLoadedMsg struct {
 }
 
 type describeLoadedMsg struct {
+	seq   int
 	title string
 	raw   string
 	body  string
@@ -215,7 +225,7 @@ func NewModel(cfg Config) Model {
 
 	pi := textinput.New()
 	pi.Prompt = ": "
-	pi.Placeholder = "gce, run, jobs, build, gcs, gke, logs, proj, ro, q"
+	pi.Placeholder = "gce, run, jobs, build, gcs, gke, logs, lb, certs, proj, ro, q"
 	pi.CharLimit = 48
 
 	ci := textinput.New()
@@ -261,6 +271,7 @@ func NewModel(cfg Config) Model {
 		height:         36,
 		paths:          make(map[string]string),
 		cache:          make(map[string]cacheEntry),
+		viewStates:     make(map[string]viewState),
 		showInspector:  true,
 		descReturnMode: modeBrowse,
 		logWinIdx:      1, // default 1h lookback
@@ -297,6 +308,52 @@ func (m Model) selectedItem() (resource.Item, bool) {
 		return resource.Item{}, false
 	}
 	return m.filtered[m.cursor], true
+}
+
+func (m *Model) saveViewState() {
+	if len(m.items) == 0 && m.filterInput.Value() == "" {
+		return
+	}
+	key := m.cacheKey(m.activeProvider().ID(), m.activePath())
+	st := viewState{
+		cursor: m.cursor,
+		offset: m.tableOffset,
+		filter: m.filterInput.Value(),
+	}
+	if item, ok := m.selectedItem(); ok {
+		st.selectedID = item.ID
+	}
+	m.viewStates[key] = st
+}
+
+func (m *Model) restoreViewState(key string) {
+	st, ok := m.viewStates[key]
+	if !ok {
+		m.applyFilter()
+		return
+	}
+	m.filterInput.SetValue(st.filter)
+	m.filtered = FilterItems(m.items, st.filter)
+	if len(m.filtered) == 0 {
+		m.cursor = 0
+		m.tableOffset = 0
+		return
+	}
+	found := false
+	if st.selectedID != "" {
+		for i, it := range m.filtered {
+			if it.ID == st.selectedID {
+				m.cursor = i
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		m.cursor = min(max(0, st.cursor), len(m.filtered)-1)
+	}
+	m.tableOffset = max(0, st.offset)
+	m.ensureCursorVisible()
 }
 
 func (m *Model) applyFilter() {
@@ -343,7 +400,7 @@ func (m *Model) fetchActive(force bool) tea.Cmd {
 			m.items = ce.items
 			m.lastSynced = ce.fetchedAt
 			m.loadErr = nil
-			m.applyFilter()
+			m.restoreViewState(key)
 			if time.Since(ce.fetchedAt) < cacheTTL {
 				m.loading = false
 				return nil
@@ -366,6 +423,8 @@ func (m *Model) fetchDescribe(item resource.Item) tea.Cmd {
 	prov := m.activeProvider()
 	scope := m.scope
 	th := m.th
+	m.descSeq++
+	seq := m.descSeq
 	m.descLoading = true
 	m.descErr = nil
 	m.descTitle = fmt.Sprintf("%s / %s", prov.Name(), item.Name)
@@ -379,15 +438,16 @@ func (m *Model) fetchDescribe(item resource.Item) tea.Cmd {
 	m.descSearchIn.Reset()
 	m.descMatches = nil
 	m.descMatchIdx = 0
+	title := m.descTitle
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		rawObj, err := prov.Describe(ctx, scope, item)
 		if err != nil {
-			return describeLoadedMsg{title: m.descTitle, err: err}
+			return describeLoadedMsg{seq: seq, title: title, err: err}
 		}
 		raw, hi, err := FormatYAML(rawObj, th)
-		return describeLoadedMsg{title: m.descTitle, raw: raw, body: hi, err: err}
+		return describeLoadedMsg{seq: seq, title: title, raw: raw, body: hi, err: err}
 	}
 }
 
@@ -480,15 +540,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		now := time.Now()
 		m.cache[msg.key] = cacheEntry{items: msg.items, fetchedAt: now}
 		if msg.key == curKey {
+			if len(m.items) > 0 {
+				m.saveViewState()
+			}
 			m.loading = false
 			m.loadErr = nil
 			m.items = msg.items
 			m.lastSynced = now
-			m.applyFilter()
+			m.restoreViewState(curKey)
 		}
 		return m, nil
 
 	case describeLoadedMsg:
+		if msg.seq != m.descSeq || m.mode != modeDescribe {
+			return m, nil
+		}
 		m.descLoading = false
 		if msg.err != nil {
 			m.descErr = msg.err
@@ -717,10 +783,9 @@ func (m Model) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if item.IsContainer && item.NextPath != "" {
+			m.saveViewState()
 			m.paths[m.activeProvider().ID()] = item.NextPath
-			m.filterInput.Reset()
-			m.cursor = 0
-			m.tableOffset = 0
+			m.resetBrowseForView()
 			return m, m.fetchActive(false)
 		}
 		m.descReturnMode = modeBrowse
@@ -740,22 +805,22 @@ func (m Model) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.openLogExplorer()
 	case "f", "s", "t", "T":
 		if m.activeProvider().ID() == "logs" {
-			next, openCmd := m.openLogExplorer()
-			lm := next.(Model)
+			lm, ok := m.initLogExplorer()
+			if !ok {
+				return m, nil
+			}
 			switch msg.String() {
 			case "f":
 				lm.logInputMode = logInputQuery
-				return lm, tea.Batch(openCmd, lm.logQueryIn.Focus())
+				return lm, tea.Batch(lm.fetchLogs(lm.logPollSeq, "", false), lm.logQueryIn.Focus())
 			case "T":
 				lm.logInputMode = logInputRange
-				return lm, tea.Batch(openCmd, lm.logRangeIn.Focus())
+				return lm, tea.Batch(lm.fetchLogs(lm.logPollSeq, "", false), lm.logRangeIn.Focus())
 			case "s":
 				lm.logSevIdx = (lm.logSevIdx + 1) % len(logSeverities)
-				lm.logPollSeq++
 				return lm, lm.fetchLogs(lm.logPollSeq, "", false)
 			case "t":
 				lm.logWinIdx = (lm.logWinIdx + 1) % len(logWindows)
-				lm.logPollSeq++
 				return lm, lm.fetchLogs(lm.logPollSeq, "", false)
 			}
 		}
@@ -830,20 +895,42 @@ func (m Model) executeAction(act resource.Action, item resource.Item) (tea.Model
 	return m, nil
 }
 
-func (m Model) switchProvider(idx int) (tea.Model, tea.Cmd) {
-	if idx == m.activeIdx {
-		return m, nil
-	}
-	m.activeIdx = idx
-	m.filterInput.Reset()
+func (m *Model) resetBrowseForView() {
+	key := m.cacheKey(m.activeProvider().ID(), m.activePath())
+	m.filterInput.SetValue(m.viewStates[key].filter)
 	m.cursor = 0
 	m.tableOffset = 0
 	m.items = nil
 	m.filtered = nil
+	m.loadErr = nil
+	m.lastSynced = time.Time{}
+}
+
+func (m Model) switchProvider(idx int) (tea.Model, tea.Cmd) {
+	if idx == m.activeIdx {
+		return m, nil
+	}
+	m.saveViewState()
+	m.activeIdx = idx
+	m.resetBrowseForView()
 	return m, m.fetchActive(false)
 }
 
+func (m Model) switchProviderPath(id, path string) (tea.Model, tea.Cmd) {
+	for i, p := range m.providers {
+		if p.ID() == id {
+			m.saveViewState()
+			m.activeIdx = i
+			m.paths[id] = path
+			m.resetBrowseForView()
+			return m, m.fetchActive(false)
+		}
+	}
+	return m, m.setToast("Unknown service: "+id, true)
+}
+
 func (m Model) stepUpPath() (tea.Model, tea.Cmd) {
+	m.saveViewState()
 	prov := m.activeProvider()
 	id := prov.ID()
 	if nav, ok := prov.(resource.PathNavigator); ok {
@@ -851,9 +938,7 @@ func (m Model) stepUpPath() (tea.Model, tea.Cmd) {
 	} else {
 		m.paths[id] = ""
 	}
-	m.filterInput.Reset()
-	m.cursor = 0
-	m.tableOffset = 0
+	m.resetBrowseForView()
 	return m, m.fetchActive(false)
 }
 
@@ -913,6 +998,16 @@ func (m Model) runPaletteCommand(cmdText string) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(m.projInput.Focus(), m.fetchProjects())
 	case "r", "refresh":
 		return m, m.fetchActive(true)
+	case "backends", "backend", "bs":
+		return m.switchProviderPath("lb", "backends")
+	case "urlmaps", "urlmap":
+		return m.switchProviderPath("lb", "urlmaps")
+	case "frontends", "frontend", "fr":
+		return m.switchProviderPath("lb", "frontends")
+	case "certmaps", "certmap", "cm":
+		return m.switchProviderPath("certs", "maps")
+	case "dnsauth", "dns":
+		return m.switchProviderPath("certs", "dnsauth")
 	}
 	for i, p := range m.providers {
 		if strings.EqualFold(p.ID(), cmdText) || strings.EqualFold(p.Name(), cmdText) {
@@ -1000,9 +1095,11 @@ func (m Model) handleDescribeKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.descMatches = nil
 			return m, nil
 		}
+		m.descSeq++
 		m.mode = m.descReturnMode
 		return m, nil
 	case "q", "d":
+		m.descSeq++
 		m.mode = m.descReturnMode
 		return m, nil
 	case "/":
@@ -1069,7 +1166,7 @@ func (m Model) handleDescribeKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) openLogExplorer() (tea.Model, tea.Cmd) {
+func (m Model) initLogExplorer() (Model, bool) {
 	if m.activeProvider().ID() == "logs" {
 		m.logBaseFilter = ""
 		m.logSevIdx = 1 // INFO+ for project-wide logs
@@ -1077,7 +1174,7 @@ func (m Model) openLogExplorer() (tea.Model, tea.Cmd) {
 	} else {
 		item, ok := m.selectedItem()
 		if !ok {
-			return m, nil
+			return m, false
 		}
 		m.logBaseFilter = item.LogFilter
 		m.logSevIdx = 0 // ALL severities for a scoped resource
@@ -1101,7 +1198,25 @@ func (m Model) openLogExplorer() (tea.Model, tea.Cmd) {
 	m.logFilterIn.Reset()
 	m.logRangeIn.Reset()
 	m.resizeComponents()
-	return m, m.fetchLogs(m.logPollSeq, "", false)
+	return m, true
+}
+
+func (m Model) openLogExplorer() (tea.Model, tea.Cmd) {
+	lm, ok := m.initLogExplorer()
+	if !ok {
+		return m, nil
+	}
+	return lm, lm.fetchLogs(lm.logPollSeq, "", false)
+}
+
+func (m *Model) resetLogQuery() {
+	m.logPollSeq++
+	m.logEntries = nil
+	m.logFiltered = nil
+	m.logCursor = 0
+	m.logOffset = 0
+	m.logNextToken = ""
+	m.logErr = nil
 }
 
 func (m Model) logBodyHeight() int {
@@ -1218,10 +1333,7 @@ func (m Model) handleLogsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.logExtraQuery = strings.TrimSpace(m.logQueryIn.Value())
 			m.logInputMode = logInputNone
 			m.logQueryIn.Blur()
-			m.logPollSeq++
-			m.logCursor = 0
-			m.logOffset = 0
-			m.logNextToken = ""
+			m.resetLogQuery()
 			return m, m.fetchLogs(m.logPollSeq, "", false)
 		}
 		var cmd tea.Cmd
@@ -1260,10 +1372,7 @@ func (m Model) handleLogsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.logRange = logs.TimeRange{}
 				m.logInputMode = logInputNone
 				m.logRangeIn.Blur()
-				m.logPollSeq++
-				m.logCursor = 0
-				m.logOffset = 0
-				m.logNextToken = ""
+				m.resetLogQuery()
 				return m, tea.Batch(m.setToast("Cleared custom range (using window "+logWindows[m.logWinIdx].label+")", false), m.fetchLogs(m.logPollSeq, "", false))
 			}
 			tr, err := logs.ParseTimeRange(raw, time.Now())
@@ -1274,10 +1383,7 @@ func (m Model) handleLogsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.logPaused = true // historical window; user can Space to resume
 			m.logInputMode = logInputNone
 			m.logRangeIn.Blur()
-			m.logPollSeq++
-			m.logCursor = 0
-			m.logOffset = 0
-			m.logNextToken = ""
+			m.resetLogQuery()
 			tz, _ := time.Now().Zone()
 			return m, tea.Batch(m.setToast("Range set: "+logs.FormatTimeRange(tr, time.Local)+" "+tz, false), m.fetchLogs(m.logPollSeq, "", false))
 		}
@@ -1342,6 +1448,7 @@ func (m Model) handleLogsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			rawObj = entry
 		}
 		raw, hi, err := FormatYAML(rawObj, m.th)
+		m.descSeq++
 		m.descTitle = fmt.Sprintf("Log Entry / %s (%s)", entry.Resource, logs.ShortTimestamp(entry.Timestamp))
 		m.descReturnMode = modeLogs
 		m.descLoading = false
@@ -1358,18 +1465,12 @@ func (m Model) handleLogsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "s":
 		m.logSevIdx = (m.logSevIdx + 1) % len(logSeverities)
-		m.logPollSeq++
-		m.logCursor = 0
-		m.logOffset = 0
-		m.logNextToken = ""
+		m.resetLogQuery()
 		return m, m.fetchLogs(m.logPollSeq, "", false)
 	case "t":
 		m.logRange = logs.TimeRange{}
 		m.logWinIdx = (m.logWinIdx + 1) % len(logWindows)
-		m.logPollSeq++
-		m.logCursor = 0
-		m.logOffset = 0
-		m.logNextToken = ""
+		m.resetLogQuery()
 		return m, m.fetchLogs(m.logPollSeq, "", false)
 	case "T":
 		m.logInputMode = logInputRange
@@ -1473,6 +1574,7 @@ func (m Model) handleProjectsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if len(m.projFiltered) == 0 {
 			return m, nil
 		}
+		m.saveViewState()
 		chosen := m.projFiltered[m.projCursor]
 		m.scope.Project = chosen.ID
 		if chosen.ConfigName != "" {
@@ -1491,9 +1593,7 @@ func (m Model) handleProjectsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.factory.Reset()
 		}
 		m.paths = make(map[string]string)
-		m.filterInput.Reset()
-		m.cursor = 0
-		m.tableOffset = 0
+		m.resetBrowseForView()
 		m.projInput.Blur()
 		m.mode = modeBrowse
 		return m, tea.Batch(m.setToast("Switched project to "+chosen.ID, false), m.fetchActive(true))
@@ -2300,10 +2400,10 @@ func (m Model) viewHelpModal() string {
 	rows := [][2]string{
 		{"j / k / ↑ / ↓", "Move cursor"},
 		{"g / G / Ctrl+u / Ctrl+d", "Jump top / bottom / half-page"},
-		{"Tab / Shift+Tab / 1-7", "Switch GCP service"},
-		{"Enter / Backspace", "Drill into container (GCS, Run Jobs) or describe"},
+		{"Tab / Shift+Tab / 1-9", "Switch GCP service"},
+		{"Enter / Backspace", "Drill into container (GCS, Run Jobs, LB, Cert Manager) or describe"},
 		{"/", "Filter current table"},
-		{":", "Command palette (:gce, :run, :jobs, :build, :gcs, :gke, :logs, :proj, :ro, :q)"},
+		{":", "Palette (:gce, :run, :jobs, :build, :gcs, :gke, :logs, :lb, :certs, :backends, :certmaps)"},
 		{"p", "Switch GCP project / gcloud config"},
 		{"d", "Full-screen YAML describe (/ search, n/N next, y value, Y all)"},
 		{"l", "Live scoped Cloud Logging tail"},

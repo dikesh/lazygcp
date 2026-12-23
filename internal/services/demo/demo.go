@@ -10,6 +10,8 @@ import (
 
 	"github.com/dikesh/lazygcp/internal/auth"
 	"github.com/dikesh/lazygcp/internal/resource"
+	"github.com/dikesh/lazygcp/internal/services/certmanager"
+	"github.com/dikesh/lazygcp/internal/services/loadbalancing"
 	"github.com/dikesh/lazygcp/internal/services/logs"
 	"github.com/dikesh/lazygcp/internal/services/storage"
 )
@@ -35,6 +37,8 @@ func NewProviders() ([]resource.Provider, logs.Fetcher) {
 		newDemoStorage(),
 		newDemoGKE(),
 		logs.NewProvider(logFetcher),
+		newDemoLoadBalancing(),
+		newDemoCertManager(),
 	}, logFetcher
 }
 
@@ -690,3 +694,278 @@ func (d *demoLogFetcher) FetchPage(_ context.Context, _ auth.Scope, q logs.Query
 		NextPageToken: "page-2",
 	}, nil
 }
+
+type demoLoadBalancing struct{}
+
+func newDemoLoadBalancing() *demoLoadBalancing { return &demoLoadBalancing{} }
+
+func (d *demoLoadBalancing) ID() string   { return "lb" }
+func (d *demoLoadBalancing) Name() string { return "Load Balancing" }
+func (d *demoLoadBalancing) Aliases() []string {
+	return []string{"loadbalancing", "loadbalancer", "gclb"}
+}
+func (d *demoLoadBalancing) ParentPath(path string) string {
+	return (&loadbalancing.Provider{}).ParentPath(path)
+}
+func (d *demoLoadBalancing) FormatPath(path string) string {
+	return (&loadbalancing.Provider{}).FormatPath(path)
+}
+func (d *demoLoadBalancing) Columns(path string) []resource.Column {
+	return (&loadbalancing.Provider{}).Columns(path)
+}
+func (d *demoLoadBalancing) List(_ context.Context, scope auth.Scope, path string) ([]resource.Item, error) {
+	switch {
+	case path == "":
+		return []resource.Item{
+			{
+				ID: "backends", Name: "Backend Services", Location: "Global + Regional",
+				Status: "READY", StatusTone: resource.ToneOK, IsContainer: true, NextPath: loadbalancing.PathBackends,
+				Columns:   []string{"Backend Services", "Global + Regional", "3", "HTTP(S)/TCP backends, NEGs, health checks, CDN, IAP & Cloud Armor", "READY"},
+				Summary:   []resource.Field{{Key: "Scope", Value: "Global + Regional"}, {Key: "Count", Value: "3"}},
+				GcloudCmd: []string{"gcloud", "compute", "backend-services", "list", "--project=" + scope.Project},
+			},
+
+			{
+				ID: "urlmaps", Name: "URL Maps", Location: "Global + Regional",
+				Status: "READY", StatusTone: resource.ToneOK, IsContainer: true, NextPath: loadbalancing.PathURLMaps,
+				Columns:   []string{"URL Maps", "Global + Regional", "2", "HTTP(S) host & path routing rules to backend services", "READY"},
+				Summary:   []resource.Field{{Key: "Scope", Value: "Global + Regional"}, {Key: "Count", Value: "2"}},
+				GcloudCmd: []string{"gcloud", "compute", "url-maps", "list", "--project=" + scope.Project},
+			},
+			{
+				ID: "frontends", Name: "Forwarding Rules", Location: "Global + Regional",
+				Status: "READY", StatusTone: resource.ToneOK, IsContainer: true, NextPath: loadbalancing.PathFrontends,
+				Columns:   []string{"Forwarding Rules", "Global + Regional", "2", "Frontend IP addresses, ports, schemes & target proxies", "READY"},
+				Summary:   []resource.Field{{Key: "Scope", Value: "Global + Regional"}, {Key: "Count", Value: "2"}},
+				GcloudCmd: []string{"gcloud", "compute", "forwarding-rules", "list", "--project=" + scope.Project},
+			},
+		}, nil
+	case path == loadbalancing.PathBackends:
+		return []resource.Item{
+			{
+				ID: "global/checkout-backend", Name: "checkout-backend", Location: "global",
+				Status: "2 backends", StatusTone: resource.ToneOK,
+				Columns: []string{"checkout-backend", "global", "EXTERNAL_MANAGED", "HTTPS", "2", "CDN,ARMOR,LOGS"},
+				Summary: []resource.Field{
+					{Key: "Scope", Value: "global"},
+					{Key: "Scheme", Value: "EXTERNAL_MANAGED"},
+					{Key: "Protocol", Value: "HTTPS"},
+					{Key: "Backends", Value: "checkout-neg-eu, checkout-neg-us"},
+					{Key: "Health Check", Value: "hc-https-443"},
+					{Key: "Features", Value: "CDN,ARMOR,LOGS"},
+				},
+				GcloudCmd: []string{"gcloud", "compute", "backend-services", "describe", "checkout-backend", "--global", "--project=" + scope.Project},
+				LogFilter: `resource.type="http_load_balancer" AND resource.labels.backend_service_name="checkout-backend"`,
+				Raw:       map[string]any{"name": "checkout-backend", "loadBalancingScheme": "EXTERNAL_MANAGED", "protocol": "HTTPS", "enableCDN": true, "securityPolicy": "prod-edge-waf"},
+			},
+			{
+				ID: "global/admin-backend", Name: "admin-backend", Location: "global",
+				Status: "1 backends", StatusTone: resource.ToneOK,
+				Columns: []string{"admin-backend", "global", "EXTERNAL_MANAGED", "HTTPS", "1", "IAP,ARMOR"},
+				Summary: []resource.Field{
+					{Key: "Scope", Value: "global"},
+					{Key: "Scheme", Value: "EXTERNAL_MANAGED"},
+					{Key: "Protocol", Value: "HTTPS"},
+					{Key: "Backends", Value: "admin-neg-eu"},
+					{Key: "Features", Value: "IAP,ARMOR"},
+				},
+				GcloudCmd: []string{"gcloud", "compute", "backend-services", "describe", "admin-backend", "--global", "--project=" + scope.Project},
+				LogFilter: `resource.type="http_load_balancer" AND resource.labels.backend_service_name="admin-backend"`,
+				Raw:       map[string]any{"name": "admin-backend", "loadBalancingScheme": "EXTERNAL_MANAGED", "protocol": "HTTPS", "iap": map[string]any{"enabled": true}},
+			},
+			{
+				ID: "asia-south1/internal-ledger-be", Name: "internal-ledger-be", Location: "asia-south1",
+				Status: "1 backends", StatusTone: resource.ToneOK,
+				Columns: []string{"internal-ledger-be", "asia-south1", "INTERNAL_MANAGED", "HTTP2", "1", "LOGS"},
+				Summary: []resource.Field{
+					{Key: "Scope", Value: "asia-south1"},
+					{Key: "Scheme", Value: "INTERNAL_MANAGED"},
+					{Key: "Protocol", Value: "HTTP2"},
+					{Key: "Backends", Value: "ledger-mig-south1"},
+				},
+				GcloudCmd: []string{"gcloud", "compute", "backend-services", "describe", "internal-ledger-be", "--region=asia-south1", "--project=" + scope.Project},
+				LogFilter: `resource.type="http_load_balancer" AND resource.labels.backend_service_name="internal-ledger-be"`,
+				Raw:       map[string]any{"name": "internal-ledger-be", "region": "asia-south1", "loadBalancingScheme": "INTERNAL_MANAGED", "protocol": "HTTP2"},
+			},
+		}, nil
+
+	case path == loadbalancing.PathURLMaps:
+		return []resource.Item{
+			{
+				ID: "global/prod-edge-urlmap", Name: "prod-edge-urlmap", Location: "global",
+				Status: "ACTIVE", StatusTone: resource.ToneOK,
+				Columns: []string{"prod-edge-urlmap", "global", "checkout-backend", "2", "2"},
+				Summary: []resource.Field{
+					{Key: "Scope", Value: "global"},
+					{Key: "Default Svc", Value: "checkout-backend"},
+					{Key: "Hosts", Value: "api.payments.example.com, admin.payments.example.com"},
+				},
+				GcloudCmd: []string{"gcloud", "compute", "url-maps", "describe", "prod-edge-urlmap", "--global", "--project=" + scope.Project},
+				LogFilter: `resource.type="http_load_balancer" AND resource.labels.url_map_name="prod-edge-urlmap"`,
+				Raw:       map[string]any{"name": "prod-edge-urlmap", "defaultService": "checkout-backend"},
+			},
+		}, nil
+	case path == loadbalancing.PathFrontends:
+		return []resource.Item{
+			{
+				ID: "global/prod-https-fr", Name: "prod-https-fr", Location: "global",
+				Status: "ACTIVE", StatusTone: resource.ToneOK,
+				Columns: []string{"prod-https-fr", "global", "34.111.22.33:443", "EXTERNAL_MANAGED", "prod-https-proxy"},
+				Summary: []resource.Field{
+					{Key: "Scope", Value: "global"},
+					{Key: "Address", Value: "34.111.22.33:443"},
+					{Key: "Scheme", Value: "EXTERNAL_MANAGED"},
+					{Key: "Target", Value: "prod-https-proxy"},
+				},
+				GcloudCmd: []string{"gcloud", "compute", "forwarding-rules", "describe", "prod-https-fr", "--global", "--project=" + scope.Project},
+				LogFilter: `resource.type="http_load_balancer" AND resource.labels.forwarding_rule_name="prod-https-fr"`,
+				Raw:       map[string]any{"name": "prod-https-fr", "IPAddress": "34.111.22.33", "portRange": "443", "target": "prod-https-proxy"},
+			},
+		}, nil
+	}
+	return nil, nil
+}
+func (d *demoLoadBalancing) Describe(_ context.Context, _ auth.Scope, item resource.Item) (any, error) {
+	return item.Raw, nil
+}
+func (d *demoLoadBalancing) Actions(_ auth.Scope, _ resource.Item) []resource.Action { return nil }
+
+type demoCertManager struct{}
+
+func newDemoCertManager() *demoCertManager { return &demoCertManager{} }
+
+func (d *demoCertManager) ID() string   { return "certs" }
+func (d *demoCertManager) Name() string { return "Cert Manager" }
+func (d *demoCertManager) Aliases() []string {
+	return []string{"certmanager", "certificates", "tls", "ssl"}
+}
+func (d *demoCertManager) ParentPath(path string) string {
+	return (&certmanager.Provider{}).ParentPath(path)
+}
+func (d *demoCertManager) FormatPath(path string) string {
+	return (&certmanager.Provider{}).FormatPath(path)
+}
+func (d *demoCertManager) Columns(path string) []resource.Column {
+	return (&certmanager.Provider{}).Columns(path)
+}
+func (d *demoCertManager) List(_ context.Context, scope auth.Scope, path string) ([]resource.Item, error) {
+	switch {
+	case path == "":
+		return []resource.Item{
+			{
+				ID: "maps", Name: "Certificate Maps", Location: "global",
+				Status: "READY", StatusTone: resource.ToneOK, IsContainer: true, NextPath: certmanager.PathMaps,
+				Columns:   []string{"Certificate Maps", "2", "TLS certificate maps & SNI hostname entries (Enter to drill into entries)", "READY"},
+				Summary:   []resource.Field{{Key: "Count", Value: "2"}},
+				GcloudCmd: []string{"gcloud", "certificate-manager", "maps", "list", "--project=" + scope.Project},
+			},
+			{
+				ID: "certs", Name: "Certificates", Location: "global",
+				Status: "READY", StatusTone: resource.ToneOK, IsContainer: true, NextPath: certmanager.PathCerts,
+				Columns:   []string{"Certificates", "2", "Google-managed & self-managed TLS certificates, SANs, provisioning state & expiry", "READY"},
+				Summary:   []resource.Field{{Key: "Count", Value: "2"}},
+				GcloudCmd: []string{"gcloud", "certificate-manager", "certificates", "list", "--project=" + scope.Project},
+			},
+			{
+				ID: "dnsauth", Name: "DNS Authorizations", Location: "global",
+				Status: "READY", StatusTone: resource.ToneOK, IsContainer: true, NextPath: certmanager.PathDNSAuth,
+				Columns:   []string{"DNS Authorizations", "1", "DNS-01 CNAME validation records for wildcard & managed certificates", "READY"},
+				Summary:   []resource.Field{{Key: "Count", Value: "1"}},
+				GcloudCmd: []string{"gcloud", "certificate-manager", "dns-authorizations", "list", "--project=" + scope.Project},
+			},
+		}, nil
+	case path == certmanager.PathMaps:
+		edgeFull := fmt.Sprintf("projects/%s/locations/global/certificateMaps/prod-edge-map", scope.Project)
+		stagingFull := fmt.Sprintf("projects/%s/locations/global/certificateMaps/staging-map", scope.Project)
+		return []resource.Item{
+			{
+				ID: edgeFull, Name: "prod-edge-map", Location: "global",
+				Status: "ATTACHED", StatusTone: resource.ToneOK,
+				IsContainer: true, NextPath: certmanager.PathMaps + "/" + edgeFull,
+				Columns: []string{"prod-edge-map", "global", "prod-https-proxy", "2026-12-22 10:15:00", "ATTACHED"},
+				Summary: []resource.Field{
+					{Key: "Location", Value: "global"},
+					{Key: "Targets", Value: "prod-https-proxy"},
+					{Key: "IPs", Value: "34.111.22.33"},
+					{Key: "Updated", Value: "2026-12-22 10:15:00"},
+				},
+				GcloudCmd: []string{"gcloud", "certificate-manager", "maps", "describe", "prod-edge-map", "--project=" + scope.Project},
+				Raw:       map[string]any{"name": edgeFull, "gclbTargets": []map[string]any{{"targetHttpsProxy": "prod-https-proxy", "ipConfigs": []map[string]any{{"ipAddress": "34.111.22.33"}}}}},
+			},
+			{
+				ID: stagingFull, Name: "staging-map", Location: "global",
+				Status: "UNATTACHED", StatusTone: resource.ToneMuted,
+				IsContainer: true, NextPath: certmanager.PathMaps + "/" + stagingFull,
+				Columns:   []string{"staging-map", "global", "-", "2026-12-19 08:40:12", "UNATTACHED"},
+				Summary:   []resource.Field{{Key: "Location", Value: "global"}, {Key: "Targets", Value: "-"}, {Key: "Updated", Value: "2026-12-19 08:40:12"}},
+				GcloudCmd: []string{"gcloud", "certificate-manager", "maps", "describe", "staging-map", "--project=" + scope.Project},
+				Raw:       map[string]any{"name": stagingFull},
+			},
+		}, nil
+	case strings.HasPrefix(path, certmanager.PathMaps+"/"):
+		mapShort := resource.ShortName(strings.TrimPrefix(path, certmanager.PathMaps+"/"))
+		return []resource.Item{
+			{
+				ID: mapShort + "/api-entry", Name: "api-entry", Location: "global",
+				Status: "ACTIVE", StatusTone: resource.ToneOK,
+				Columns: []string{"api-entry", "api.payments.example.com", "api-payments-tls", "2026-12-22 10:14:20", "ACTIVE"},
+				Summary: []resource.Field{
+					{Key: "Map", Value: mapShort},
+					{Key: "Hostname", Value: "api.payments.example.com"},
+					{Key: "Certificates", Value: "api-payments-tls"},
+					{Key: "State", Value: "ACTIVE"},
+				},
+				GcloudCmd: []string{"gcloud", "certificate-manager", "maps", "entries", "describe", "api-entry", "--map=" + mapShort, "--project=" + scope.Project},
+				Raw:       map[string]any{"name": "api-entry", "hostname": "api.payments.example.com", "certificates": []string{"api-payments-tls"}, "state": "ACTIVE"},
+			},
+			{
+				ID: mapShort + "/wildcard-entry", Name: "wildcard-entry", Location: "global",
+				Status: "PENDING", StatusTone: resource.ToneWarn,
+				Columns: []string{"wildcard-entry", "*.payments.example.com", "wildcard-payments-tls", "2026-12-23 09:02:11", "PENDING"},
+				Summary: []resource.Field{
+					{Key: "Map", Value: mapShort},
+					{Key: "Hostname", Value: "*.payments.example.com"},
+					{Key: "Certificates", Value: "wildcard-payments-tls"},
+					{Key: "State", Value: "PENDING"},
+				},
+				GcloudCmd: []string{"gcloud", "certificate-manager", "maps", "entries", "describe", "wildcard-entry", "--map=" + mapShort, "--project=" + scope.Project},
+				Raw:       map[string]any{"name": "wildcard-entry", "hostname": "*.payments.example.com", "certificates": []string{"wildcard-payments-tls"}, "state": "PENDING"},
+			},
+		}, nil
+	case path == certmanager.PathCerts:
+		return []resource.Item{
+			{
+				ID: "api-payments-tls", Name: "api-payments-tls", Location: "global",
+				Status: "ACTIVE", StatusTone: resource.ToneOK,
+				Columns:   []string{"api-payments-tls", "MANAGED", "api.payments.example.com", "2027-03-15 00:00:00", "ACTIVE"},
+				Summary:   []resource.Field{{Key: "Type", Value: "MANAGED"}, {Key: "Domains", Value: "api.payments.example.com"}, {Key: "Expires", Value: "2027-03-15 00:00:00"}},
+				GcloudCmd: []string{"gcloud", "certificate-manager", "certificates", "describe", "api-payments-tls", "--project=" + scope.Project},
+				Raw:       map[string]any{"name": "api-payments-tls", "sanDnsnames": []string{"api.payments.example.com"}, "managed": map[string]any{"state": "ACTIVE"}},
+			},
+			{
+				ID: "wildcard-payments-tls", Name: "wildcard-payments-tls", Location: "global",
+				Status: "PROVISIONING", StatusTone: resource.ToneWarn,
+				Columns:   []string{"wildcard-payments-tls", "MANAGED", "*.payments.example.com", "-", "PROVISIONING"},
+				Summary:   []resource.Field{{Key: "Type", Value: "MANAGED"}, {Key: "Domains", Value: "*.payments.example.com"}, {Key: "Issue", Value: "AUTHORIZATION_ISSUE: Waiting for CNAME"}},
+				GcloudCmd: []string{"gcloud", "certificate-manager", "certificates", "describe", "wildcard-payments-tls", "--project=" + scope.Project},
+				Raw:       map[string]any{"name": "wildcard-payments-tls", "sanDnsnames": []string{"*.payments.example.com"}, "managed": map[string]any{"state": "PROVISIONING"}},
+			},
+		}, nil
+	case path == certmanager.PathDNSAuth:
+		return []resource.Item{
+			{
+				ID: "payments-dns-auth", Name: "payments-dns-auth", Location: "global",
+				Status: "CNAME", StatusTone: resource.ToneOK,
+				Columns:   []string{"payments-dns-auth", "payments.example.com", "_acme-challenge.payments.example.com.", "9a8b7c.authorize.certificatemanager.goog.", "CNAME"},
+				Summary:   []resource.Field{{Key: "Domain", Value: "payments.example.com"}, {Key: "Record", Value: "_acme-challenge.payments.example.com."}, {Key: "Data", Value: "9a8b7c.authorize.certificatemanager.goog."}},
+				GcloudCmd: []string{"gcloud", "certificate-manager", "dns-authorizations", "describe", "payments-dns-auth", "--project=" + scope.Project},
+				Raw:       map[string]any{"name": "payments-dns-auth", "domain": "payments.example.com", "dnsResourceRecord": map[string]any{"name": "_acme-challenge.payments.example.com.", "type": "CNAME", "data": "9a8b7c.authorize.certificatemanager.goog."}},
+			},
+		}, nil
+	}
+	return nil, nil
+}
+func (d *demoCertManager) Describe(_ context.Context, _ auth.Scope, item resource.Item) (any, error) {
+	return item.Raw, nil
+}
+func (d *demoCertManager) Actions(_ auth.Scope, _ resource.Item) []resource.Action { return nil }

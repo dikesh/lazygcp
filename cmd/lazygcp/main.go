@@ -9,10 +9,12 @@ import (
 
 	"github.com/dikesh/lazygcp/internal/auth"
 	"github.com/dikesh/lazygcp/internal/resource"
+	"github.com/dikesh/lazygcp/internal/services/certmanager"
 	"github.com/dikesh/lazygcp/internal/services/cloudbuild"
 	"github.com/dikesh/lazygcp/internal/services/compute"
 	"github.com/dikesh/lazygcp/internal/services/demo"
 	"github.com/dikesh/lazygcp/internal/services/gke"
+	"github.com/dikesh/lazygcp/internal/services/loadbalancing"
 	"github.com/dikesh/lazygcp/internal/services/logs"
 	"github.com/dikesh/lazygcp/internal/services/run"
 	"github.com/dikesh/lazygcp/internal/services/runjobs"
@@ -78,6 +80,8 @@ func main() {
 			storage.New(factory),
 			gke.New(factory),
 			logs.NewProvider(logFetcher),
+			loadbalancing.New(factory),
+			certmanager.New(factory),
 		}
 	}
 

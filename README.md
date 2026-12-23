@@ -14,7 +14,9 @@ LazyGCP talks directly to GCP REST APIs for instant browsing, filtering, YAML in
   - **Cloud Build (`:build`)** — Recent builds across all regions (`locations/-` with global fallback), open console log URL (`o`), retry (`R`), cancel active build (`x`), scoped build logs (`l`).
   - **Cloud Storage (`:gcs`)** — Bucket list with hierarchical prefix/object drill-down (`Enter` / `Backspace`), inline UTF-8 text preview (≤64 KiB), delete object (`D`).
   - **GKE Clusters (`:gke`)** — Clusters across all regions/zones, `get-credentials` (`k`), optional `k9s` handoff (`K`).
-  - **Cloud Logging (`:logs` + `l`)** — Interactive Log Explorer (project-wide or scoped to any VM / Cloud Run / Job / Build) with server-side severity (`s`), time window (`t`), raw Cloud Logging query (`f`), local filter (`/`), pagination (`m`), live polling (`Space`), and full YAML entry inspection (`Enter`).
+  - **Cloud Logging (`:logs` + `l`)** — Interactive Log Explorer (project-wide or scoped to any VM / Cloud Run / Job / Build) with server-side severity (`s`), time window (`t`), custom local time range (`T`), raw Cloud Logging query (`f`), chronological/newest toggle (`o`), local filter (`/`), pagination (`m`), live polling (`Space`), and full YAML entry inspection (`Enter`).
+  - **Load Balancing (`:lb`, `:backends`, `:urlmaps`, `:frontends`)** — Global & regional Backend Services (NEGs, health checks, CDN/IAP/Cloud Armor, scoped HTTP LB logs), URL Maps, and Forwarding Rules.
+  - **Cert Manager (`:certs`, `:certmaps`, `:dnsauth`)** — Certificate Maps with SNI hostname Entry drill-down (`Enter` / `Backspace`), Managed & Self-Managed Certificates (SANs, provisioning state, expiry), and DNS-01 Authorizations (CNAME records).
 - **Safety Guardrails**
   - Automatic `PROD` badge when the active project ID matches production naming (`prod`, `prd`, `production`).
   - `--read-only` flag and runtime `:ro` toggle to block all mutating and destructive actions.
@@ -63,8 +65,8 @@ go build -o lazygcp ./cmd/lazygcp
 |---|---|
 | `j` / `k` / `↑` / `↓` | Move cursor |
 | `g` / `G` / `Ctrl+u` / `Ctrl+d` | Top / bottom / half-page scroll |
-| `Tab` / `Shift+Tab` / `1`–`7` | Switch GCP service |
-| `Enter` | Drill into container (GCS bucket/prefix, Cloud Run Job executions) or open YAML describe |
+| `Tab` / `Shift+Tab` / `1`–`9` | Switch GCP service |
+| `Enter` | Drill into container (GCS, Run Job executions, LB & Cert Manager sections/entries) or open YAML describe |
 | `Backspace` / `Esc` | Step up one drill-down level / clear active filter |
 | `/` | Multi-token substring filter across all table columns |
 | `:` | Command palette (`:gce`, `:run`, `:jobs`, `:build`, `:gcs`, `:gke`, `:logs`, `:proj`, `:ro`, `:q`) |
