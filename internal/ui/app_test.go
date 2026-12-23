@@ -645,3 +645,38 @@ func TestPaletteAutocompleteAndSelection(t *testing.T) {
 		t.Fatalf("expected alias 'vm' to match 'gce' first, got %+v", m.paletteMatches)
 	}
 }
+
+func TestTimezoneToggleLocalAndUTC(t *testing.T) {
+	origUTC := resource.UseUTC()
+	defer resource.SetUseUTC(origUTC)
+	resource.SetUseUTC(false)
+
+	providers, logFetcher := demo.NewProviders()
+	m := NewModel(Config{
+		Scope:        auth.Scope{Project: "prod-payments-eu", Demo: true},
+		Providers:    providers,
+		LogFetcher:   logFetcher,
+		DemoProjects: demo.Projects(),
+	})
+
+	// Press Z in browse -> switches to UTC, updates prompt & adds UTC pill.
+	next, _ := m.Update(tea.KeyPressMsg{Code: 'Z', Text: "Z"})
+	m = next.(Model)
+	if !resource.UseUTC() || m.logRangeIn.Prompt != "range (UTC): " {
+		t.Fatalf("expected UTC mode after Z, got utc=%v prompt=%q", resource.UseUTC(), m.logRangeIn.Prompt)
+	}
+
+	// Palette `:local` switches back to local time.
+	next, _ = m.runPaletteCommand("local")
+	m = next.(Model)
+	if resource.UseUTC() {
+		t.Fatalf("expected :local to disable UTC mode")
+	}
+
+	// Palette `:utc` switches to UTC again.
+	next, _ = m.runPaletteCommand("utc")
+	m = next.(Model)
+	if !resource.UseUTC() {
+		t.Fatalf("expected :utc to enable UTC mode")
+	}
+}

@@ -5,21 +5,37 @@ import (
 	"fmt"
 	"os/exec"
 	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	cbapi "google.golang.org/api/cloudbuild/v1"
+	cbv2 "google.golang.org/api/cloudbuild/v2"
 
 	"github.com/dikesh/lazygcp/internal/auth"
 	"github.com/dikesh/lazygcp/internal/resource"
 )
 
+// defaultBuildRegions is used as a fallback if cloudbuild/v2 Locations.List is unavailable.
+var defaultBuildRegions = []string{
+	"us-central1", "us-east1", "us-east4", "us-west1", "us-west2",
+	"europe-west1", "europe-west2", "europe-west3", "europe-west4",
+	"asia-south1", "asia-east1", "asia-northeast1", "asia-southeast1",
+	"australia-southeast1",
+}
+
 type Provider struct {
 	factory *auth.ClientFactory
+	locMu   sync.Mutex
+	locs    map[string][]string
 }
 
 func New(factory *auth.ClientFactory) *Provider {
-	return &Provider{factory: factory}
+	return &Provider{
+		factory: factory,
+		locs:    make(map[string][]string),
+	}
 }
 
 func (p *Provider) ID() string        { return "build" }
@@ -45,6 +61,81 @@ func (p *Provider) client(ctx context.Context, scope auth.Scope) (*cbapi.Service
 	return cbapi.NewService(ctx, opts...)
 }
 
+func (p *Provider) locationsForProject(ctx context.Context, scope auth.Scope) []string {
+	p.locMu.Lock()
+	cached := p.locs[scope.Project]
+	p.locMu.Unlock()
+
+	if len(cached) > 0 {
+		return mergeUniqueLocations(cached, scope.Region)
+	}
+
+	var discovered []string
+	if opts, err := p.factory.Options(ctx, scope); err == nil {
+		if svc2, err := cbv2.NewService(ctx, opts...); err == nil {
+			parent := "projects/" + scope.Project
+			pageToken := ""
+			for {
+				call := svc2.Projects.Locations.List(parent).PageSize(100).Context(ctx)
+				if pageToken != "" {
+					call = call.PageToken(pageToken)
+				}
+				resp, err := call.Do()
+				if err != nil {
+					discovered = nil
+					break
+				}
+				for _, loc := range resp.Locations {
+					if loc.LocationId != "" {
+						discovered = append(discovered, loc.LocationId)
+					}
+				}
+				if resp.NextPageToken == "" {
+					break
+				}
+				pageToken = resp.NextPageToken
+			}
+		}
+	}
+
+	if len(discovered) == 0 {
+		discovered = defaultBuildRegions
+	}
+	locs := mergeUniqueLocations(append([]string{"global"}, discovered...), scope.Region)
+
+	p.locMu.Lock()
+	p.locs[scope.Project] = locs
+	p.locMu.Unlock()
+	return locs
+}
+
+func mergeUniqueLocations(locs []string, extra string) []string {
+	seen := make(map[string]struct{}, len(locs)+2)
+	out := make([]string, 0, len(locs)+2)
+	add := func(l string) {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			return
+		}
+		if _, ok := seen[l]; ok {
+			return
+		}
+		seen[l] = struct{}{}
+		out = append(out, l)
+	}
+	add("global")
+	add(extra)
+	for _, l := range locs {
+		add(l)
+	}
+	return out
+}
+
+type locatedBuild struct {
+	loc   string
+	build *cbapi.Build
+}
+
 func (p *Provider) List(ctx context.Context, scope auth.Scope, _ string) ([]resource.Item, error) {
 	if scope.Project == "" {
 		return nil, fmt.Errorf("no active GCP project; press `p` to select a project")
@@ -54,21 +145,85 @@ func (p *Provider) List(ctx context.Context, scope auth.Scope, _ string) ([]reso
 		return nil, err
 	}
 
-	parent := fmt.Sprintf("projects/%s/locations/-", scope.Project)
-	resp, err := svc.Projects.Locations.Builds.List(parent).PageSize(60).Context(ctx).Do()
-	if err != nil {
-		// Fall back to global builds endpoint if wildcard locations/- isn't enabled.
-		resp, err = svc.Projects.Builds.List(scope.Project).PageSize(60).Context(ctx).Do()
-		if err != nil {
-			return nil, err
-		}
+	// Cloud Build v1 rejects locations/- wildcard, so query global + regional locations concurrently.
+	locs := p.locationsForProject(ctx, scope)
+	const maxWorkers = 12
+	sem := make(chan struct{}, maxWorkers)
+
+	var (
+		mu       sync.Mutex
+		wg       sync.WaitGroup
+		all      []locatedBuild
+		okCount  int
+		firstErr error
+	)
+
+	for _, loc := range locs {
+		wg.Add(1)
+		go func(region string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+
+			parent := fmt.Sprintf("projects/%s/locations/%s", scope.Project, region)
+			resp, err := svc.Projects.Locations.Builds.List(parent).PageSize(30).Context(ctx).Do()
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				return
+			}
+			okCount++
+			for _, b := range resp.Builds {
+				all = append(all, locatedBuild{loc: region, build: b})
+			}
+		}(loc)
+	}
+	wg.Wait()
+
+	if okCount == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 
-	items := make([]resource.Item, 0, len(resp.Builds))
-	for _, b := range resp.Builds {
-		items = append(items, buildToItem(scope, b))
+	merged := mergeAndSortBuilds(all, 60)
+	items := make([]resource.Item, 0, len(merged))
+	for _, lb := range merged {
+		items = append(items, buildToItem(scope, lb.build, lb.loc))
 	}
 	return items, nil
+}
+
+func mergeAndSortBuilds(in []locatedBuild, limit int) []locatedBuild {
+	seen := make(map[string]struct{}, len(in))
+	dedup := make([]locatedBuild, 0, len(in))
+	for _, lb := range in {
+		if lb.build == nil || lb.build.Id == "" {
+			continue
+		}
+		if _, ok := seen[lb.build.Id]; ok {
+			continue
+		}
+		seen[lb.build.Id] = struct{}{}
+		dedup = append(dedup, lb)
+	}
+	sort.SliceStable(dedup, func(i, j int) bool {
+		ti, ei := time.Parse(time.RFC3339Nano, dedup[i].build.CreateTime)
+		tj, ej := time.Parse(time.RFC3339Nano, dedup[j].build.CreateTime)
+		if ei == nil && ej == nil && !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return dedup[i].build.CreateTime > dedup[j].build.CreateTime
+	})
+	if limit > 0 && len(dedup) > limit {
+		dedup = dedup[:limit]
+	}
+	return dedup
 }
 
 func (p *Provider) Describe(ctx context.Context, scope auth.Scope, item resource.Item) (any, error) {
@@ -155,13 +310,17 @@ func (p *Provider) Actions(_ auth.Scope, item resource.Item) []resource.Action {
 	return actions
 }
 
-func buildToItem(scope auth.Scope, b *cbapi.Build) resource.Item {
-	loc := parseLocation(b.Name)
+func buildToItem(scope auth.Scope, b *cbapi.Build, fallbackLoc string) resource.Item {
+	loc := parseLocation(b.Name, fallbackLoc)
 	sid := shortID(b.Id)
 	src := summarizeSource(b)
 	dur := formatDuration(b.StartTime, b.FinishTime, isActiveStatus(b.Status))
-	created := trimTime(b.CreateTime)
+	created := resource.FormatTimestamp(b.CreateTime)
 	tone := buildTone(b.Status)
+	resName := b.Name
+	if resName == "" && loc != "" && b.Id != "" {
+		resName = fmt.Sprintf("projects/%s/locations/%s/builds/%s", scope.Project, loc, b.Id)
+	}
 
 	steps := fmt.Sprintf("%d steps", len(b.Steps))
 	images := "-"
@@ -195,7 +354,7 @@ func buildToItem(scope auth.Scope, b *cbapi.Build) resource.Item {
 		LogFilter: fmt.Sprintf(`resource.type="build" AND resource.labels.build_id="%s"`, b.Id),
 		Raw:       b,
 		Meta: map[string]string{
-			"resource_name": b.Name,
+			"resource_name": resName,
 			"log_url":       b.LogUrl,
 		},
 	}
@@ -251,12 +410,15 @@ func summarizeSource(b *cbapi.Build) string {
 	return "-"
 }
 
-func parseLocation(fullName string) string {
+func parseLocation(fullName, fallback string) string {
 	parts := strings.Split(fullName, "/")
 	for i := 0; i+1 < len(parts); i++ {
 		if parts[i] == "locations" {
 			return parts[i+1]
 		}
+	}
+	if strings.TrimSpace(fallback) != "" {
+		return fallback
 	}
 	return "global"
 }
@@ -328,13 +490,6 @@ func openBrowser(url string) error {
 		cmd = exec.Command("xdg-open", url)
 	}
 	return cmd.Start()
-}
-
-func trimTime(ts string) string {
-	if len(ts) >= 19 {
-		return strings.ReplaceAll(ts[:19], "T", " ")
-	}
-	return nonEmpty(ts, "-")
 }
 
 func nonEmpty(s, fallback string) string {

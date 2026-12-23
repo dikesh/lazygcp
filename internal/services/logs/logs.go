@@ -333,15 +333,7 @@ func SeverityTone(sev string) resource.StatusTone {
 }
 
 func ShortTimestamp(ts string) string {
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
-		if t, err := time.Parse(layout, ts); err == nil {
-			return t.In(time.Local).Format("2006-01-02 15:04:05")
-		}
-	}
-	if len(ts) >= 19 {
-		return strings.ReplaceAll(ts[:19], "T", " ")
-	}
-	return ts
+	return resource.FormatTimestamp(ts)
 }
 
 func OneLine(s string) string {

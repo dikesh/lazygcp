@@ -285,9 +285,4 @@ func trimDate(ts string) string {
 	return ts
 }
 
-func trimTime(ts string) string {
-	if len(ts) >= 19 {
-		return strings.ReplaceAll(ts[:19], "T", " ")
-	}
-	return ts
-}
+func trimTime(ts string) string { return resource.FormatTimestamp(ts) }

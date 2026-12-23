@@ -216,12 +216,7 @@ func openBrowser(url string) error {
 	return cmd.Start()
 }
 
-func trimTime(ts string) string {
-	if len(ts) >= 19 {
-		return strings.ReplaceAll(ts[:19], "T", " ")
-	}
-	return nonEmpty(ts, "-")
-}
+func trimTime(ts string) string { return resource.FormatTimestamp(ts) }
 
 func nonEmpty(s, fallback string) string {
 	if strings.TrimSpace(s) == "" {

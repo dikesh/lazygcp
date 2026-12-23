@@ -272,9 +272,8 @@ func NewModel(cfg Config) Model {
 	lfi.Placeholder = "filter loaded logs..."
 	lfi.CharLimit = 96
 
-	tzName, _ := time.Now().Zone()
 	lri := textinput.New()
-	lri.Prompt = fmt.Sprintf("range (%s): ", tzName)
+	lri.Prompt = fmt.Sprintf("range (%s): ", resource.TimezoneLabel())
 	lri.Placeholder = "15:30 .. 15:45  or  2026-12-22 15:30 .. 15:45 (or RFC3339 Z)"
 	lri.CharLimit = 80
 
@@ -815,6 +814,8 @@ func (m Model) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "r":
 		return m, m.fetchActive(true)
+	case "Z":
+		return m, m.applyTimezoneMode(!resource.UseUTC())
 	case "/":
 		m.mode = modeFilter
 		cmd := m.filterInput.Focus()
@@ -1049,6 +1050,7 @@ func (m Model) paletteCatalog() []paletteEntry {
 		paletteEntry{Cmd: "certmaps", Desc: "Cert Manager → Certificate Maps", Aliases: []string{"certmap", "cm"}},
 		paletteEntry{Cmd: "dnsauth", Desc: "Cert Manager → DNS Authorizations", Aliases: []string{"dns"}},
 		paletteEntry{Cmd: "proj", Desc: "Switch GCP project / gcloud config", Aliases: []string{"p", "project", "projects", "ctx"}},
+		paletteEntry{Cmd: "tz", Desc: "Toggle Local / UTC timestamps", Aliases: []string{"timezone", "utc", "local"}},
 		paletteEntry{Cmd: "ro", Desc: "Toggle read-only mode", Aliases: []string{"readonly", "read-only"}},
 		paletteEntry{Cmd: "refresh", Desc: "Force refresh current view", Aliases: []string{"r"}},
 		paletteEntry{Cmd: "quit", Desc: "Quit LazyGCP", Aliases: []string{"q", "exit"}},
@@ -1189,6 +1191,12 @@ func (m Model) runPaletteCommand(cmdText string) (tea.Model, tea.Cmd) {
 		m.projInput.Reset()
 		m.projCursor = 0
 		return m, tea.Batch(m.projInput.Focus(), m.fetchProjects())
+	case "tz", "timezone":
+		return m, m.applyTimezoneMode(!resource.UseUTC())
+	case "utc":
+		return m, m.applyTimezoneMode(true)
+	case "local":
+		return m, m.applyTimezoneMode(false)
 	case "r", "refresh":
 		return m, m.fetchActive(true)
 	case "backends", "backend", "bs":
@@ -1568,7 +1576,8 @@ func (m Model) handleLogsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.resetLogQuery()
 				return m, tea.Batch(m.setToast("Cleared custom range (using window "+logWindows[m.logWinIdx].label+")", false), m.fetchLogs(m.logPollSeq, "", false))
 			}
-			tr, err := logs.ParseTimeRange(raw, time.Now())
+			loc := resource.DisplayLocation()
+			tr, err := logs.ParseTimeRange(raw, time.Now().In(loc))
 			if err != nil {
 				return m, m.setToast(err.Error(), true)
 			}
@@ -1577,8 +1586,8 @@ func (m Model) handleLogsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.logInputMode = logInputNone
 			m.logRangeIn.Blur()
 			m.resetLogQuery()
-			tz, _ := time.Now().Zone()
-			return m, tea.Batch(m.setToast("Range set: "+logs.FormatTimeRange(tr, time.Local)+" "+tz, false), m.fetchLogs(m.logPollSeq, "", false))
+			tz := resource.TimezoneLabel()
+			return m, tea.Batch(m.setToast("Range set: "+logs.FormatTimeRange(tr, loc)+" "+tz, false), m.fetchLogs(m.logPollSeq, "", false))
 		}
 		var cmd tea.Cmd
 		m.logRangeIn, cmd = m.logRangeIn.Update(msg)
@@ -1667,11 +1676,14 @@ func (m Model) handleLogsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.fetchLogs(m.logPollSeq, "", false)
 	case "T":
 		m.logInputMode = logInputRange
+		m.logRangeIn.Prompt = fmt.Sprintf("range (%s): ", resource.TimezoneLabel())
 		if !m.logRange.IsZero() {
-			m.logRangeIn.SetValue(logs.FormatTimeRange(m.logRange, time.Local))
+			m.logRangeIn.SetValue(logs.FormatTimeRange(m.logRange, resource.DisplayLocation()))
 			m.logRangeIn.CursorEnd()
 		}
 		return m, m.logRangeIn.Focus()
+	case "Z":
+		return m, m.applyTimezoneMode(!resource.UseUTC())
 	case "o":
 		prevKey, hadSel := m.selectedLogKey()
 		m.logDesc = !m.logDesc
@@ -2008,6 +2020,24 @@ func (m Model) renderCompactHeader() string {
 	return lipgloss.NewStyle().Padding(0, 1).Render(TruncateCell(strings.Join(parts, " "), max(10, m.width-2)))
 }
 
+func (m *Model) applyTimezoneMode(utc bool) tea.Cmd {
+	resource.SetUseUTC(utc)
+	tz := resource.TimezoneLabel()
+	m.logRangeIn.Prompt = fmt.Sprintf("range (%s): ", tz)
+	// Clear cached formatted rows so all services re-render timestamps in the new timezone.
+	m.cache = make(map[string]cacheEntry)
+	label := tz + " (local)"
+	if utc {
+		label = "UTC"
+	}
+	toast := m.setToast("Timezone: "+label, false)
+	if m.mode == modeLogs {
+		// Log Explorer entries carry raw RFC3339 timestamps and re-format on render immediately.
+		return toast
+	}
+	return tea.Batch(toast, m.fetchActive(true))
+}
+
 func (m Model) contextPills() []string {
 	var pills []string
 	if auth.IsProdProject(m.scope.Project) {
@@ -2015,6 +2045,9 @@ func (m Model) contextPills() []string {
 	}
 	if m.scope.ReadOnly {
 		pills = append(pills, m.th.roBadge.Render("RO"))
+	}
+	if resource.UseUTC() {
+		pills = append(pills, m.th.envBadge.Render("UTC"))
 	}
 	if m.scope.Demo {
 		pills = append(pills, m.th.demoBadge.Render("DEMO"))
@@ -2477,13 +2510,13 @@ func (m Model) viewLogs() string {
 	sevChip := m.th.envBadge.Render("SEV:" + logSeverities[m.logSevIdx])
 	winChip := m.th.envBadge.Render("WIN:" + logWindows[m.logWinIdx].label)
 	if !m.logRange.IsZero() {
-		tz, _ := time.Now().Zone()
-		winChip = m.th.envBadge.Render("RANGE:" + logs.FormatTimeRange(m.logRange, time.Local) + " " + tz)
+		winChip = m.th.envBadge.Render("RANGE:" + logs.FormatTimeRange(m.logRange, resource.DisplayLocation()) + " " + resource.TimezoneLabel())
 	}
 	ordChip := m.th.envBadge.Render("ORD:↑")
 	if m.logDesc {
 		ordChip = m.th.envBadge.Render("ORD:↓")
 	}
+	tzChip := m.th.envBadge.Render("TZ:" + resource.TimezoneLabel())
 	countChip := m.th.metaText.Render(fmt.Sprintf("(%d)", len(m.logFiltered)))
 	if len(m.logFiltered) > 0 {
 		countChip = m.th.metaText.Render(fmt.Sprintf("(%d/%d)", m.logCursor+1, len(m.logFiltered)))
@@ -2493,7 +2526,7 @@ func (m Model) viewLogs() string {
 		moreChip = "  " + m.th.keyHint.Render("[m] older")
 	}
 
-	hdr := m.th.brandBadge.Render("LOGS") + "  " + m.th.projectName.Render(m.logTitle) + "  " + state + "  " + sevChip + " " + winChip + " " + ordChip + " " + countChip + moreChip
+	hdr := m.th.brandBadge.Render("LOGS") + "  " + m.th.projectName.Render(m.logTitle) + "  " + state + "  " + sevChip + " " + winChip + " " + ordChip + " " + tzChip + " " + countChip + moreChip
 	eff := m.logActiveFilter
 	if eff == "" {
 		eff = m.effectiveLogFilter()
@@ -2579,9 +2612,9 @@ func (m Model) viewLogs() string {
 		if q := m.logFilterIn.Value(); q != "" {
 			left += "   " + m.th.envBadge.Render("/ "+q) + " " + m.th.metaText.Render("(Esc clear)")
 		}
-		right := fmt.Sprintf("%s sev  %s win  %s range  %s order  %s query  %s filter  %s older  %s pause  %s copy  %s back",
+		right := fmt.Sprintf("%s sev  %s win  %s range  %s ord  %s tz  %s query  %s filter  %s older  %s pause  %s copy  %s back",
 			m.th.keyHint.Render("s"), m.th.keyHint.Render("t"), m.th.keyHint.Render("T"),
-			m.th.keyHint.Render("o"), m.th.keyHint.Render("f"), m.th.keyHint.Render("/"),
+			m.th.keyHint.Render("o"), m.th.keyHint.Render("Z"), m.th.keyHint.Render("f"), m.th.keyHint.Render("/"),
 			m.th.keyHint.Render("m"), m.th.keyHint.Render("Space"), m.th.keyHint.Render("y"), m.th.keyHint.Render("Esc"))
 		bot = m.renderFooterRow(left, right)
 	}
@@ -2690,6 +2723,7 @@ func (m Model) viewHelpModal() string {
 		{"d", "Full-screen YAML describe (/ search, n/N next, y value, Y all)"},
 		{"l", "Live scoped Cloud Logging tail"},
 		{"y", "Copy equivalent gcloud command"},
+		{"Z", "Toggle timestamps between Local timezone and UTC (:tz)"},
 		{"i", "Toggle bottom details drawer"},
 		{"r", "Force refresh active view"},
 		{"q / Ctrl+c", "Quit"},

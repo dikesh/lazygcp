@@ -263,12 +263,4 @@ func statusTone(status string) resource.StatusTone {
 	}
 }
 
-func trimTime(ts string) string {
-	if len(ts) >= 19 {
-		return strings.ReplaceAll(ts[:19], "T", " ")
-	}
-	if ts == "" {
-		return "-"
-	}
-	return ts
-}
+func trimTime(ts string) string { return resource.FormatTimestamp(ts) }

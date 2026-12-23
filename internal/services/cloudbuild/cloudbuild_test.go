@@ -26,7 +26,7 @@ func TestBuildMappingAndActions(t *testing.T) {
 		},
 	}
 
-	it := buildToItem(scope, b)
+	it := buildToItem(scope, b, "")
 	if it.Name != "a91f4c02" || it.Location != "asia-south1" {
 		t.Fatalf("unexpected id/location: %q / %q", it.Name, it.Location)
 	}
@@ -58,7 +58,7 @@ func TestBuildMappingAndActions(t *testing.T) {
 		FinishTime: "2026-12-22T12:02:15Z",
 		Images:     []string{"gcr.io/demo-proj/api:latest"},
 	}
-	dit := buildToItem(scope, done)
+	dit := buildToItem(scope, done, "global")
 	if dit.Columns[3] != "2m15s" {
 		t.Fatalf("expected duration 2m15s, got %q", dit.Columns[3])
 	}
@@ -69,5 +69,25 @@ func TestBuildMappingAndActions(t *testing.T) {
 		if a.Key == "x" {
 			t.Fatalf("completed build should not expose [x] cancel action")
 		}
+	}
+}
+
+func TestMergeAndSortBuildsAcrossRegions(t *testing.T) {
+	in := []locatedBuild{
+		{loc: "global", build: &cbapi.Build{Id: "b-old", CreateTime: "2026-12-23T11:13:01Z"}},
+		{loc: "us-central1", build: &cbapi.Build{Id: "b-new", CreateTime: "2026-12-23T12:00:05Z"}},
+		{loc: "asia-south1", build: &cbapi.Build{Id: "b-mid", CreateTime: "2026-12-23T11:55:00Z"}},
+		{loc: "asia-south1", build: &cbapi.Build{Id: "b-mid", CreateTime: "2026-12-23T11:55:00Z"}}, // duplicate
+	}
+	got := mergeAndSortBuilds(in, 60)
+	if len(got) != 3 {
+		t.Fatalf("expected 3 deduplicated builds, got %d", len(got))
+	}
+	if got[0].build.Id != "b-new" || got[0].loc != "us-central1" || got[1].build.Id != "b-mid" || got[2].build.Id != "b-old" {
+		t.Fatalf("unexpected build sort order: %+v", got)
+	}
+	item := buildToItem(auth.Scope{Project: "demo-proj"}, got[0].build, got[0].loc)
+	if item.Location != "us-central1" || !strings.Contains(resource.FormatCommand(item.GcloudCmd), "--region=us-central1") {
+		t.Fatalf("expected fallback location us-central1 on build with empty Name, got loc=%q cmd=%v", item.Location, item.GcloudCmd)
 	}
 }
