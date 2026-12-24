@@ -476,6 +476,7 @@ func TestViewStateRestoresCursorOnStepUpAndTabSwitch(t *testing.T) {
 
 type countingProvider struct {
 	id         string
+	items      []resource.Item
 	calls      atomic.Int32
 	blockUntil chan struct{}
 	canceled   atomic.Bool
@@ -496,6 +497,9 @@ func (p *countingProvider) List(ctx context.Context, _ auth.Scope, _ string) ([]
 			return nil, ctx.Err()
 		case <-p.blockUntil:
 		}
+	}
+	if p.items != nil {
+		return p.items, nil
 	}
 	return []resource.Item{{ID: p.id + "-1", Name: p.id + "-item", Columns: []string{p.id + "-item"}}}, nil
 }
@@ -678,5 +682,76 @@ func TestTimezoneToggleLocalAndUTC(t *testing.T) {
 	m = next.(Model)
 	if !resource.UseUTC() {
 		t.Fatalf("expected :utc to enable UTC mode")
+	}
+}
+
+func TestWatchModeCycleSilentRefreshAndStatusAlert(t *testing.T) {
+	p1 := &countingProvider{
+		id: "build",
+		items: []resource.Item{
+			{ID: "b1", Name: "2a39810c", Status: "WORKING", Columns: []string{"2a39810c", "WORKING"}},
+			{ID: "b2", Name: "9fa51005", Status: "SUCCESS", Columns: []string{"9fa51005", "SUCCESS"}},
+		},
+	}
+	p2 := &countingProvider{id: "run"}
+
+	m := NewModel(Config{
+		Scope:        auth.Scope{Project: "demo-proj", Demo: true},
+		Providers:    []resource.Provider{p1, p2},
+		DemoProjects: demo.Projects(),
+	})
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 148, Height: 34})
+	m = next.(Model)
+	if cmd := m.fetchActive(true); cmd != nil {
+		next, _ = m.Update(cmd())
+		m = next.(Model)
+	}
+
+	// `w` cycles 15s -> 30s -> 60s -> OFF.
+	for _, want := range []time.Duration{15 * time.Second, 30 * time.Second, 60 * time.Second, 0} {
+		next, _ = m.Update(tea.KeyPressMsg{Code: 'w', Text: "w"})
+		m = next.(Model)
+		if m.watchInterval != want {
+			t.Fatalf("expected watchInterval=%v, got %v", want, m.watchInterval)
+		}
+	}
+
+	// Enable custom interval via `:watch 20s`.
+	next, _ = m.runPaletteCommand("watch 20s")
+	m = next.(Model)
+	if m.watchInterval != 20*time.Second {
+		t.Fatalf("expected watchInterval=20s, got %v", m.watchInterval)
+	}
+
+	// Simulate build transitioning WORKING -> SUCCESS on watch tick.
+	p1.items = []resource.Item{
+		{ID: "b1", Name: "2a39810c", Status: "SUCCESS", Columns: []string{"2a39810c", "SUCCESS"}},
+		{ID: "b2", Name: "9fa51005", Status: "SUCCESS", Columns: []string{"9fa51005", "SUCCESS"}},
+	}
+	next, cmd := m.Update(watchTickMsg{seq: m.watchSeq})
+	m = next.(Model)
+	if !m.watchRefreshing || m.loading {
+		t.Fatalf("expected silent watchRefreshing=true with loading=false")
+	}
+	if cmd == nil {
+		t.Fatalf("expected watch fetch cmd")
+	}
+	next, _ = m.Update(cmd())
+	m = next.(Model)
+	if m.watchRefreshing {
+		t.Fatalf("expected watchRefreshing=false after completion")
+	}
+	if !strings.Contains(m.toastText, "2a39810c: WORKING → SUCCESS") {
+		t.Fatalf("expected status transition toast, got %q", m.toastText)
+	}
+	if m.toastErr {
+		t.Fatalf("expected non-error toast for SUCCESS transition")
+	}
+
+	// Switching provider stops watch mode cleanly.
+	next, _ = m.Update(tea.KeyPressMsg{Code: '2', Text: "2"})
+	m = next.(Model)
+	if m.watchInterval != 0 {
+		t.Fatalf("expected watch mode to stop on provider switch, got %v", m.watchInterval)
 	}
 }

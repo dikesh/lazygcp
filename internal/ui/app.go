@@ -98,20 +98,23 @@ type Model struct {
 	width  int
 	height int
 
-	activeIdx     int
-	paths         map[string]string // per-provider drill-down path (e.g. GCS bucket/prefix)
-	cache         map[string]cacheEntry
-	viewStates    map[string]viewState
-	items         []resource.Item
-	filtered      []resource.Item
-	cursor        int
-	tableOffset   int
-	loading       bool
-	loadErr       error
-	lastSynced    time.Time
-	fetchSeq      int
-	fetchCancel   context.CancelFunc
-	showInspector bool
+	activeIdx       int
+	paths           map[string]string // per-provider drill-down path (e.g. GCS bucket/prefix)
+	cache           map[string]cacheEntry
+	viewStates      map[string]viewState
+	items           []resource.Item
+	filtered        []resource.Item
+	cursor          int
+	tableOffset     int
+	loading         bool
+	loadErr         error
+	lastSynced      time.Time
+	fetchSeq        int
+	fetchCancel     context.CancelFunc
+	watchInterval   time.Duration
+	watchSeq        int
+	watchRefreshing bool
+	showInspector   bool
 
 	mode viewMode
 
@@ -183,14 +186,25 @@ type Model struct {
 // --- Messages ---
 
 type itemsLoadedMsg struct {
-	seq   int
-	key   string
-	items []resource.Item
-	err   error
+	seq    int
+	key    string
+	items  []resource.Item
+	err    error
+	silent bool
 }
 
 type debouncedFetchMsg struct {
 	seq int
+}
+
+type watchTickMsg struct {
+	seq int
+}
+
+var watchIntervals = []time.Duration{
+	15 * time.Second,
+	30 * time.Second,
+	60 * time.Second,
 }
 
 type describeLoadedMsg struct {
@@ -408,6 +422,146 @@ func (m *Model) setToast(text string, isErr bool) tea.Cmd {
 	})
 }
 
+func (m *Model) stopWatch() {
+	m.watchInterval = 0
+	m.watchSeq++
+	m.watchRefreshing = false
+}
+
+func (m *Model) scheduleWatchTick(seq int, d time.Duration) tea.Cmd {
+	return tea.Tick(d, func(time.Time) tea.Msg {
+		return watchTickMsg{seq: seq}
+	})
+}
+
+func (m *Model) setWatchInterval(d time.Duration) tea.Cmd {
+	if d <= 0 {
+		m.stopWatch()
+		return m.setToast("Watch mode: OFF", false)
+	}
+	m.watchInterval = d
+	m.watchSeq++
+	m.watchRefreshing = false
+	seq := m.watchSeq
+	return tea.Batch(
+		m.setToast(fmt.Sprintf("Watch mode: every %s", formatWatchDuration(d)), false),
+		m.scheduleWatchTick(seq, d),
+	)
+}
+
+func (m *Model) cycleWatchMode() tea.Cmd {
+	if m.watchInterval <= 0 {
+		return m.setWatchInterval(watchIntervals[0])
+	}
+	for i, d := range watchIntervals {
+		if m.watchInterval == d {
+			if i+1 < len(watchIntervals) {
+				return m.setWatchInterval(watchIntervals[i+1])
+			}
+			return m.setWatchInterval(0)
+		}
+	}
+	return m.setWatchInterval(0)
+}
+
+func formatWatchDuration(d time.Duration) string {
+	secs := int(d / time.Second)
+	if secs%60 == 0 && secs >= 60 {
+		return fmt.Sprintf("%dm", secs/60)
+	}
+	return fmt.Sprintf("%ds", secs)
+}
+
+func (m *Model) fetchActiveWatch() tea.Cmd {
+	m.cancelActiveFetch()
+	prov := m.activeProvider()
+	path := m.activePath()
+	key := m.cacheKey(prov.ID(), path)
+	scope := m.scope
+	m.watchRefreshing = true
+	seq := m.fetchSeq
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	m.fetchCancel = cancel
+	return func() tea.Msg {
+		defer cancel()
+		items, err := prov.List(ctx, scope, path)
+		return itemsLoadedMsg{seq: seq, key: key, items: items, err: err, silent: true}
+	}
+}
+
+func isActiveStatus(s string) bool {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "WORKING", "QUEUED", "RUNNING", "PENDING", "PROVISIONING", "STAGING", "STOPPING", "RECONCILING", "CREATING", "DELETING", "STARTING":
+		return true
+	}
+	return false
+}
+
+func isTerminalStatus(s string) bool {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "SUCCESS", "SUCCEEDED", "FAILURE", "FAILED", "CANCELLED", "CANCELED", "TIMEOUT", "INTERNAL_ERROR", "READY", "ACTIVE", "TERMINATED", "STOPPED":
+		return true
+	}
+	return false
+}
+
+func isFailureStatus(s string) bool {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "FAILURE", "FAILED", "TIMEOUT", "INTERNAL_ERROR", "CANCELLED", "CANCELED":
+		return true
+	}
+	return false
+}
+
+type statusTransition struct {
+	name    string
+	from    string
+	to      string
+	isError bool
+}
+
+func detectStatusTransitions(prev, next []resource.Item, selectedID string) (statusTransition, int) {
+	if len(prev) == 0 || len(next) == 0 {
+		return statusTransition{}, 0
+	}
+	prevByID := make(map[string]string, len(prev))
+	for _, it := range prev {
+		if it.ID != "" {
+			prevByID[it.ID] = strings.ToUpper(strings.TrimSpace(it.Status))
+		}
+	}
+	var all []statusTransition
+	var selectedHit *statusTransition
+	for _, it := range next {
+		oldSt, ok := prevByID[it.ID]
+		if !ok || !isActiveStatus(oldSt) {
+			continue
+		}
+		newSt := strings.ToUpper(strings.TrimSpace(it.Status))
+		if oldSt == newSt || !isTerminalStatus(newSt) {
+			continue
+		}
+		tr := statusTransition{
+			name:    it.Name,
+			from:    oldSt,
+			to:      newSt,
+			isError: isFailureStatus(newSt),
+		}
+		all = append(all, tr)
+		if it.ID == selectedID {
+			trCopy := tr
+			selectedHit = &trCopy
+		}
+	}
+	if len(all) == 0 {
+		return statusTransition{}, 0
+	}
+	if selectedHit != nil {
+		return *selectedHit, len(all)
+	}
+	return all[0], len(all)
+}
+
 func (m *Model) cancelActiveFetch() {
 	m.fetchSeq++
 	if m.fetchCancel != nil {
@@ -588,6 +742,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.fetchActive(false)
 
+	case watchTickMsg:
+		if msg.seq != m.watchSeq || m.watchInterval <= 0 {
+			return m, nil
+		}
+		if m.mode != modeBrowse || m.loading || m.watchRefreshing {
+			return m, m.scheduleWatchTick(m.watchSeq, m.watchInterval)
+		}
+		return m, m.fetchActiveWatch()
+
 	case itemsLoadedMsg:
 		if msg.seq != 0 && msg.seq != m.fetchSeq {
 			return m, nil
@@ -599,23 +762,55 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if msg.key == curKey {
 				m.loading = false
+				m.watchRefreshing = false
+				if msg.silent && len(m.items) > 0 {
+					var cmds []tea.Cmd
+					cmds = append(cmds, m.setToast("Watch refresh failed: "+ShortGCPError(msg.err, m.scope.Project), true))
+					if m.watchInterval > 0 {
+						cmds = append(cmds, m.scheduleWatchTick(m.watchSeq, m.watchInterval))
+					}
+					return m, tea.Batch(cmds...)
+				}
 				m.loadErr = msg.err
 			}
 			return m, nil
 		}
 		now := time.Now()
 		m.cache[msg.key] = cacheEntry{items: msg.items, fetchedAt: now}
+		var cmds []tea.Cmd
 		if msg.key == curKey {
+			prevItems := m.items
+			prevSelID := ""
+			if sel, ok := m.selectedItem(); ok {
+				prevSelID = sel.ID
+			}
 			if len(m.items) > 0 {
 				m.saveViewState()
 			}
 			m.loading = false
+			m.watchRefreshing = false
 			m.loadErr = nil
 			m.items = msg.items
 			m.lastSynced = now
 			m.restoreViewState(curKey)
+
+			if msg.silent {
+				if tr, total := detectStatusTransitions(prevItems, msg.items, prevSelID); total > 0 {
+					note := fmt.Sprintf("%s: %s → %s", tr.name, tr.from, tr.to)
+					if total > 1 {
+						note += fmt.Sprintf(" (+%d more)", total-1)
+					}
+					cmds = append(cmds,
+						m.setToast(note, tr.isError),
+						tea.Notify("LazyGCP — "+m.activeProvider().Name(), note),
+					)
+				}
+				if m.watchInterval > 0 {
+					cmds = append(cmds, m.scheduleWatchTick(m.watchSeq, m.watchInterval))
+				}
+			}
 		}
-		return m, nil
+		return m, tea.Batch(cmds...)
 
 	case describeLoadedMsg:
 		if msg.seq != m.descSeq || m.mode != modeDescribe {
@@ -814,6 +1009,8 @@ func (m Model) handleBrowseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "r":
 		return m, m.fetchActive(true)
+	case "w":
+		return m, m.cycleWatchMode()
 	case "Z":
 		return m, m.applyTimezoneMode(!resource.UseUTC())
 	case "/":
@@ -966,6 +1163,7 @@ func (m Model) executeAction(act resource.Action, item resource.Item) (tea.Model
 }
 
 func (m *Model) resetBrowseForView() {
+	m.stopWatch()
 	key := m.cacheKey(m.activeProvider().ID(), m.activePath())
 	m.filterInput.SetValue(m.viewStates[key].filter)
 	m.cursor = 0
@@ -1050,6 +1248,7 @@ func (m Model) paletteCatalog() []paletteEntry {
 		paletteEntry{Cmd: "certmaps", Desc: "Cert Manager → Certificate Maps", Aliases: []string{"certmap", "cm"}},
 		paletteEntry{Cmd: "dnsauth", Desc: "Cert Manager → DNS Authorizations", Aliases: []string{"dns"}},
 		paletteEntry{Cmd: "proj", Desc: "Switch GCP project / gcloud config", Aliases: []string{"p", "project", "projects", "ctx"}},
+		paletteEntry{Cmd: "watch", Desc: "Toggle live Watch mode (15s / 30s / 60s / off)", Aliases: []string{"w", "poll"}},
 		paletteEntry{Cmd: "tz", Desc: "Toggle Local / UTC timestamps", Aliases: []string{"timezone", "utc", "local"}},
 		paletteEntry{Cmd: "ro", Desc: "Toggle read-only mode", Aliases: []string{"readonly", "read-only"}},
 		paletteEntry{Cmd: "refresh", Desc: "Force refresh current view", Aliases: []string{"r"}},
@@ -1158,8 +1357,9 @@ func (m Model) handlePaletteKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "enter":
-		cmdText := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(m.paletteIn.Value())), ":")
-		if len(m.paletteMatches) > 0 && (cmdText != "" || m.paletteCursor >= 0) {
+		rawInput := strings.TrimPrefix(strings.TrimSpace(strings.ToLower(m.paletteIn.Value())), ":")
+		cmdText := rawInput
+		if !strings.Contains(rawInput, " ") && len(m.paletteMatches) > 0 && (rawInput != "" || m.paletteCursor >= 0) {
 			cmdText = m.paletteMatches[m.paletteCursor].Cmd
 		}
 		m.paletteIn.Blur()
@@ -1199,6 +1399,10 @@ func (m Model) runPaletteCommand(cmdText string) (tea.Model, tea.Cmd) {
 		return m, m.applyTimezoneMode(false)
 	case "r", "refresh":
 		return m, m.fetchActive(true)
+	case "w", "watch", "poll":
+		return m, m.cycleWatchMode()
+	case "watch off", "watch 0", "watch stop":
+		return m, m.setWatchInterval(0)
 	case "backends", "backend", "bs":
 		return m.switchProviderPath("lb", "backends")
 	case "urlmaps", "urlmap":
@@ -1209,6 +1413,20 @@ func (m Model) runPaletteCommand(cmdText string) (tea.Model, tea.Cmd) {
 		return m.switchProviderPath("certs", "maps")
 	case "dnsauth", "dns":
 		return m.switchProviderPath("certs", "dnsauth")
+	}
+	if strings.HasPrefix(cmdText, "watch ") {
+		arg := strings.TrimSpace(strings.TrimPrefix(cmdText, "watch "))
+		if arg == "off" || arg == "0" || arg == "stop" {
+			return m, m.setWatchInterval(0)
+		}
+		d, err := time.ParseDuration(arg)
+		if err != nil {
+			return m, m.setToast("Invalid watch interval (try e.g. 15s, 30s, 1m, off)", true)
+		}
+		if d < 5*time.Second {
+			return m, m.setToast("Minimum watch interval is 5s", true)
+		}
+		return m, m.setWatchInterval(d)
 	}
 	for i, p := range m.providers {
 		if strings.EqualFold(p.ID(), cmdText) || strings.EqualFold(p.Name(), cmdText) {
@@ -2232,6 +2450,13 @@ func (m Model) renderTable(width, bodyRows int) string {
 		}
 		titleLeft += "  " + m.th.envBadge.Render(crumb)
 	}
+	if m.watchInterval > 0 {
+		icon := "●"
+		if m.watchRefreshing {
+			icon = "⟳"
+		}
+		titleLeft += "  " + m.th.statusStyle(resource.ToneOK).Render(fmt.Sprintf("%s WATCH %s", icon, formatWatchDuration(m.watchInterval)))
+	}
 
 	titleLine := TruncateCell(titleLeft, width)
 
@@ -2396,9 +2621,10 @@ func (m Model) renderFooter() string {
 		left += "   " + m.th.envBadge.Render("/ "+q) + " " + m.th.metaText.Render("(Esc clear)")
 	}
 
-	hints := fmt.Sprintf("%s palette  %s filter  %s project  %s details  %s refresh  %s help  %s quit",
+	hints := fmt.Sprintf("%s palette  %s filter  %s project  %s watch  %s details  %s refresh  %s help  %s quit",
 		m.th.keyHint.Render(":"), m.th.keyHint.Render("/"), m.th.keyHint.Render("p"),
-		m.th.keyHint.Render("i"), m.th.keyHint.Render("r"), m.th.keyHint.Render("?"), m.th.keyHint.Render("q"))
+		m.th.keyHint.Render("w"), m.th.keyHint.Render("i"), m.th.keyHint.Render("r"),
+		m.th.keyHint.Render("?"), m.th.keyHint.Render("q"))
 	return m.renderFooterRow(left, hints)
 }
 
@@ -2723,6 +2949,7 @@ func (m Model) viewHelpModal() string {
 		{"d", "Full-screen YAML describe (/ search, n/N next, y value, Y all)"},
 		{"l", "Live scoped Cloud Logging tail"},
 		{"y", "Copy equivalent gcloud command"},
+		{"w", "Watch mode: auto-refresh current view (15s / 30s / 60s / off) + status alerts"},
 		{"Z", "Toggle timestamps between Local timezone and UTC (:tz)"},
 		{"i", "Toggle bottom details drawer"},
 		{"r", "Force refresh active view"},

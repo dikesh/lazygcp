@@ -74,6 +74,7 @@ go build -o lazygcp ./cmd/lazygcp
 | `d` | Full-screen syntax-highlighted YAML describe (`/` search, `n`/`N` matches, `y` yank line value, `Y` copy full YAML) |
 | `l` | Interactive Cloud Logging Explorer (`s` sev, `t` window, `T` timestamp range, `o` order, `f` query, `/` filter, `Enter` inspect YAML, `m` older, `Space` pause, `y` copy cmd) |
 | `y` | Copy equivalent `gcloud` command to clipboard |
+| `w` | Watch mode: auto-refresh active table (`15s` → `30s` → `60s` → `off`, or `:watch 20s`) with status-change alerts |
 | `Z` | Toggle timestamps between Local timezone and UTC (`:tz`, `:utc`, `:local`) |
 | `i` | Toggle bottom details drawer |
 | `r` | Force refresh active resource view |
